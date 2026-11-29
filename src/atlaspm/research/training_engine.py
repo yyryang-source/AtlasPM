@@ -93,7 +93,7 @@ def _metrics(rows):
 def train(payload, *, feature_cache_dir=None, **kwargs):
     """Run a synthetic experiment; optional feature cache is scoped to this call."""
     validate_panel_metadata(payload,kwargs.get("horizon",5),kwargs.get("sequence_length",1))
-    if "prepared_panel" in kwargs:
+    if "prepared_panel" in kwargs or "_reviewed_context" in kwargs:
         raise ValueError("EXTERNAL_PREPARED_PANEL_NOT_ALLOWED")
     with feature_workspace(feature_cache_dir) as column:
         return _train(payload,feature_column=column,**kwargs)
@@ -102,7 +102,7 @@ def train(payload, *, feature_cache_dir=None, **kwargs):
 def train_parquet(root, manifest, *, feature_cache_dir, batch_rows=4096, max_assets_per_session=100000, **kwargs):
     """Stream validated synthetic partitions into the same fold engine."""
     validate_panel_metadata(manifest,kwargs.get("horizon",5),kwargs.get("sequence_length",1))
-    if "prepared_panel" in kwargs:
+    if "prepared_panel" in kwargs or "_reviewed_context" in kwargs:
         raise ValueError("EXTERNAL_PREPARED_PANEL_NOT_ALLOWED")
     from contextlib import ExitStack, closing
     from atlaspm.research.training_parquet import iter_sessions
@@ -119,8 +119,13 @@ def train_parquet(root, manifest, *, feature_cache_dir, batch_rows=4096, max_ass
 
 
 def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
-          embargo_sessions=1, ridge_alpha=1., models=None, seed=42, sequence_length=1, sequence_epochs=12, device='cpu', ensemble=None, checkpoint_path=None, batch_size=64, mixed_precision=False, array_budget_mib=None, spill_dir=None, prediction_archive_path=None, feature_column=None, prepared_panel=None, model_artifact_path=None, epoch_checkpoint=False, monitoring=None, regime_ensemble=None, incremental_ridge=False, model_parameters=None, next_session=None, training_window_sessions=None, entry_lag_sessions=0):
-    validate_panel_metadata(payload,horizon,sequence_length)
+          embargo_sessions=1, ridge_alpha=1., models=None, seed=42, sequence_length=1, sequence_epochs=12, device='cpu', ensemble=None, checkpoint_path=None, batch_size=64, mixed_precision=False, array_budget_mib=None, spill_dir=None, prediction_archive_path=None, feature_column=None, prepared_panel=None, model_artifact_path=None, epoch_checkpoint=False, monitoring=None, regime_ensemble=None, incremental_ridge=False, model_parameters=None, next_session=None, training_window_sessions=None, entry_lag_sessions=0, _reviewed_context=None):
+    if _reviewed_context is not None:
+        from atlaspm.research.reviewed_training import ReviewedContext
+        if type(_reviewed_context) is not ReviewedContext:
+            raise ValueError("VERIFIED_DATA_REVIEW_CONTEXT_REQUIRED")
+        _reviewed_context.validate_kernel(payload,locals())
+    validate_panel_metadata(payload,horizon,sequence_length,_reviewed_context=_reviewed_context)
     models = ['ridge','historical_mean'] if models is None else models
     if not isinstance(models,list) or not models or any(m not in MODELS+SEQUENCE_MODELS for m in models) or len(set(models))!=len(models):
         raise ValueError('INVALID_MODEL_SELECTION')
@@ -151,7 +156,7 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
         raise ValueError('INVALID_REGIME_ENSEMBLE_CONFIG')
     if next_session is not None and prepared_panel is not None:
         raise ValueError('AS_OF_FORECAST_REQUIRES_OBSERVED_JSON_PANEL')
-    panel=prepared_panel if prepared_panel is not None else build_panel(payload,horizon,sequence_length,compact=True,feature_column=feature_column,regime_config=regime_ensemble.get('market',{}) if regime_ensemble is not None else None,next_session=next_session,entry_lag_sessions=entry_lag_sessions)
+    panel=prepared_panel if prepared_panel is not None else build_panel(payload,horizon,sequence_length,compact=True,feature_column=feature_column,regime_config=regime_ensemble.get('market',{}) if regime_ensemble is not None else None,next_session=next_session,entry_lag_sessions=entry_lag_sessions,_reviewed_context=_reviewed_context)
     if model_artifact_path is not None:
         artifact_store=ModelArtifacts(model_artifact_path)
     folds=iter_purged_folds(panel,minimum_train_sessions=minimum_train_sessions,
@@ -307,7 +312,9 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
                         test_start=panel['dates'][fold['test_start_index']],
                         test_end=panel['dates'][fold['test_end_index']],
                         latest_train_label=panel['dates'][fold['latest_training_label_end']],
-                        settings=snapshot_settings,weights=weights,**FLAGS))
+                        settings=snapshot_settings,weights=weights,
+                        **({'data_origin':payload['data_origin'],
+                            'admission_request_id':_reviewed_context.request_id} if _reviewed_context is not None else {}),**FLAGS))
                 if len(values)!=len(test_rows):
                     raise ValueError('MODEL_OUTPUT_ROW_COUNT_MISMATCH:'+name)
                 model_settings[name]=settings
