@@ -14,7 +14,7 @@ from atlaspm.execution.oms_controls import verify_audit_chain
 from atlaspm.framework.trained_cycle import run_trained_fixture
 
 
-def smoke(example):
+def smoke(example=None):
     panel={"mode":"synthetic","synthetic_fixture":True,
            "feature_names":["momentum","variation"],"sessions":list(sessions(85,4))}
     marks=[]
@@ -35,7 +35,10 @@ def smoke(example):
     if outcome["status"]!="SYNTHETIC_CASH_CLOSED_LOOP_COMPLETE":
         raise ValueError("SMOKE_STRATEGY_FAILED:"+outcome["status"])
     holdout=outcome["holdout"]
-    fixture=json.loads(Path(example).read_text(encoding="utf-8"))
+    from atlaspm.testing_fixtures import load
+    from copy import deepcopy
+    original=json.loads(Path(example).read_text(encoding="utf-8")) if example is not None else load()
+    fixture=deepcopy(original)
     fixture["paper"]["fill_fraction"]=.5
     fixture["paper"]["duplicate_last_event"]=True
     root=Path("local_data")
@@ -44,7 +47,7 @@ def smoke(example):
         db=Path(tmp)/"receipts.sqlite3"
         first=execute(db,"SYN:acceptance",fixture)
         second=execute(db,"SYN:acceptance",fixture)
-        trained_fixture=json.loads(Path(example).read_text(encoding="utf-8"))
+        trained_fixture=deepcopy(original)
         trained=run_trained_fixture(trained_fixture,registry_path=Path(tmp)/"trained.sqlite3")
     paper=first["report"]
     checks={
@@ -78,7 +81,7 @@ def smoke(example):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--example",type=Path,default=Path("examples/unified_portfolio_synthetic.json"))
+    p.add_argument("--example",type=Path,help="Explicit synthetic JSON; defaults to packaged acceptance data")
     args=p.parse_args()
     report=smoke(args.example)
     print(json.dumps(report,indent=2,allow_nan=False))

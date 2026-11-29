@@ -154,11 +154,9 @@ def multiasset_fixture(*, checkpoint, event_count=None, scenario="normal"):
     Fixed packaged basket only. Reuses exact-leg independent preflight and
     OMS; not a real account recovery API or a second order system.
     """
-    import json
-    from pathlib import Path
+    from atlaspm.testing_fixtures import load as load_fixture
     from atlaspm.research.event_queue import _transaction
-    root=Path(__file__).resolve().parents[3]/"examples"
-    ledger,plan,journal=[json.loads((root/name).read_text(encoding="utf-8"))
+    ledger,plan,journal=[load_fixture(name)
         for name in ("institutional_batch_ledger.json","institutional_batch_plan.json","paper_oms_events.json")]
     all_events=journal["events"]
     if scenario in {"cancel","unknown"}:
@@ -266,12 +264,17 @@ def main():
     import argparse,json
     from pathlib import Path
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture",default="examples/unified_portfolio_synthetic.json")
+    parser.add_argument("--fixture",help="Explicit synthetic JSON; defaults to packaged acceptance data")
     args=parser.parse_args()
-    path=Path(args.fixture)
-    if path.stat().st_size>1024*1024:
-        raise ValueError("FIXTURE_SIZE_LIMIT")
-    result=run_fixture(json.loads(path.read_text(encoding="utf-8")))
+    if args.fixture:
+        path=Path(args.fixture)
+        if path.stat().st_size>1024*1024:
+            raise ValueError("FIXTURE_SIZE_LIMIT")
+        payload=json.loads(path.read_text(encoding="utf-8"))
+    else:
+        from atlaspm.testing_fixtures import load
+        payload=load()
+    result=run_fixture(payload)
     print(json.dumps({"decision":result["decision"],"attribution":result.get("attribution"),
                       "reason":result.get("reason"),**FLAGS},indent=2))
     return 0 if result["decision"]=="SYNTHETIC_EVENT_TO_FLAT_COMPLETE" else 1

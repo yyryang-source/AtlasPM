@@ -161,12 +161,17 @@ def main():
     import json
     from pathlib import Path
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture",type=Path,default=Path("examples/unified_portfolio_synthetic.json"))
+    parser.add_argument("--fixture",type=Path,help="Explicit synthetic JSON; defaults to packaged acceptance data")
     parser.add_argument("--registry",default="local_data/trained_cycle.sqlite3")
     args=parser.parse_args()
-    if args.fixture.stat().st_size>1024*1024:
-        raise ValueError("TRAINED_CYCLE_FIXTURE_SIZE_LIMIT")
-    report=run_trained_fixture(json.loads(args.fixture.read_text(encoding="utf-8")),registry_path=args.registry)
+    if args.fixture:
+        if args.fixture.stat().st_size>1024*1024:
+            raise ValueError("TRAINED_CYCLE_FIXTURE_SIZE_LIMIT")
+        payload=json.loads(args.fixture.read_text(encoding="utf-8"))
+    else:
+        from atlaspm.testing_fixtures import load
+        payload=load()
+    report=run_trained_fixture(payload,registry_path=args.registry)
     print(json.dumps({k:v for k,v in report.items() if k not in {"cycle","research_rows"}},indent=2,allow_nan=False))
     return 0 if report["decision"]=="SYNTHETIC_TRAINED_EVENT_TO_FEEDBACK_COMPLETE" else 1
 
