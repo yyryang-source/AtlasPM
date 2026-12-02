@@ -64,6 +64,53 @@ A minimal configuration file can contain:
 
 Supported tabular models reuse the existing implementations: Ridge, historical mean, Elastic Net, Random Forest, LightGBM, XGBoost, CatBoost and MLP. Install the corresponding optional dependencies. This reviewed adapter currently uses one-session feature windows; sequence-model and direct factor-lake admission remain separately blocked. Horizon is a count of observed sessions, not a calendar-day conversion. An entry lag of one changes the label to the next-session-close entry convention; it does not create executable orders.
 
+## Export from the existing factor store
+
+The existing factor store can produce the typed panel directly. No Python code
+or manual feature JSON is needed. Run normal source ingestion and factor
+materialization first, and ingest dated identity claims with the existing
+security-master workflow. The identity ledger must resolve selected symbols to
+`conid:` or `ISIN:` identities known before each observation date.
+
+Supply a provider/evidence-backed CSV with the exact columns:
+
+```text
+symbol,trade_date,observed_at,available_at,decision_at
+```
+
+There must be one row per selected factor symbol/date. `observed_at` is the
+actual exchange closing observation timestamp. `available_at` must be the
+**maximum actual availability of every input used in the selected feature row**;
+`decision_at` is the later, common per-session research cutoff on that same date.
+Do not populate these with assumed publication times. The exporter validates
+ordering and exact coverage; the reviewer must verify the receipt's provenance
+and meaning. Unknown publication timing remains a blocker.
+
+```sh
+python -m atlaspm.research.reviewed_export --source sqlite --start 2020-01-02 --end 2020-01-31 --symbols AAA BBB --features ret_1d mom_5d --availability-csv local_data/review/availability.csv --output local_data/review/panel.json
+```
+
+Use `--source hf` for existing HF factors; this also reruns the existing unified
+factor-lineage preflight. The selected source and its price-adjustment convention
+are retained. Known corporate actions affecting selected securities block this
+export until an appropriate adjusted-source review is available; the exporter
+never invents split adjustments or dividend total returns.
+
+The Gateway reads projected columns in batches of 512, with at most 128 selected
+symbols, 16 factors, 367 calendar days and 50,000 output rows (25,000 by default).
+Missing required sessions, unavailable factors, duplicate identities or receipts,
+unknown identity, source mutation and changed evidence all block publication.
+The exporter checks factor and metadata content hashes, the logical claims
+ledger and its primary evidence before and after reading. It writes only a
+private JSON panel and `.lineage.json` sidecar, never a replacement database.
+SQLite exports also reconcile factor closes against the existing source observations and retain source-provider tags. Known synthetic/fixture source tags cannot be exported as external data. Existing different output bytes are not overwritten; identical retries are safe.
+
+Submit the sidecar as part of the `quality_review` evidence and the actual
+availability receipt as part of `point_in_time` evidence. Exporting does not
+approve data. The ordinary signed request/review/train workflow below is still
+required. Deterministic fixture pipelines must use `--test-fixture`; this keeps
+fixture provenance explicit through export and training.
+
 ## Operator workflow
 
 Install the numerical dependencies:
@@ -114,4 +161,4 @@ python -m unittest tests.research.test_training_reviewed_admission -v
 
 The tests use clearly marked deterministic fixtures and actual Ridge fitting. They cover exact data/evidence binding, independent configured reviewer, signature checks, expiry, revocation (including during a fit), identity and point-in-time validation, code changes, idempotency and artifact inference. They do not certify any external dataset or authorize a strategy.
 
-V5/V6 exploratory preflights still report their unresolved source/rights/identity gaps. This implementation does not treat their receipts as certification, does not automatically export or certify every existing factor-lake partition, and does not remove live backtest, Paper or live-execution gates.
+V5/V6 exploratory preflights still report their unresolved source/rights/identity gaps. This implementation does not treat their receipts as certification, does not certify every existing factor-lake partition, and does not remove live backtest, Paper or live-execution gates.
