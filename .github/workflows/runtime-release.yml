@@ -25,7 +25,7 @@ jobs:
       - name: Install bounded offline acceptance dependencies
         run: python -m pip install -e ".[portfolio,calendar]"
       - name: Runtime configuration, packaged fixtures and recovery regression
-        run: python -W error::ResourceWarning -m unittest tests.interfaces.test_runtime_system tests.interfaces.test_packaged_fixtures tests.interfaces.test_runtime_acceptance -v
+        run: python -W error::ResourceWarning -m unittest tests.interfaces.test_runtime_system tests.interfaces.test_packaged_fixtures tests.interfaces.test_runtime_acceptance tests.interfaces.test_system_routes -v
       - name: One minute paced synthetic endurance and forced process-death recovery
         run: python scripts/maintenance/verify_runtime.py --cycles 60
       - name: Clean installed wheel offline and trained lifecycle

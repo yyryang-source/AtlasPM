@@ -9,6 +9,10 @@ directory's ignored `local_data/` directory.
 python -m pip install -e ".[portfolio,calendar]"
 atlaspm system setup
 atlaspm system doctor
+atlaspm system research
+atlaspm system train --synthetic
+atlaspm system backtest --synthetic
+atlaspm system paper --synthetic
 atlaspm system offline
 atlaspm system monitor
 atlaspm system status
@@ -22,6 +26,81 @@ schemas and writes `local_data/atlaspm.toml` only when missing. It preserves
 existing settings and operator pause state. The offline command uses explicitly
 synthetic resources bundled in the wheel and works outside a source checkout.
 It does not load a production dataset or contact a provider.
+
+The public CLI retains its existing top-level commands; the following system
+subactions connect to the existing business implementations:
+
+| Subaction | Actual path and boundary |
+| --- | --- |
+| `data-sync` | One configured source-adapter pass; excludes AI and local queue drain; network sources require `--allow-network` |
+| `research` | Current persisted research, or bounded local request with `--file`; no network |
+| `train --request-id ID` | Exact signed dataset/configuration admission through `reviewed_training`; `--registry` selects the existing research registry |
+| `train --synthetic` | Actual numerical training, saved artifacts, central decision, simulation and matured feedback on packaged synthetic data |
+| `backtest --synthetic` | Existing continuous synthetic research/replay with its configured checkpoint |
+| `backtest --exploratory --file REQUEST` | Existing historical walk-forward on a bounded local CSV; no formal data/backtest certification |
+| `paper --synthetic` | Existing event-to-flat synthetic OMS cycle with independent risk and reconciled attribution |
+| `paper --allow-network --dedicated-session` | Existing read-only IBKR Paper runtime, never order submission; requires a reviewed market-plan file, 1–20 cycles and a 65–300 second interval |
+
+`--output local_data/report.json` saves the returned report. Monitor and
+read-only Paper accept `--cycles` and `--interval` overrides. Stop/takeover blocks
+new research, training, replay and Paper work. Resume grants no new permissions.
+Doctor and status expose the actual route inventory and its admission boundaries.
+
+Local research request examples (save under `local_data/`; replace identifiers,
+dates and paths with reviewed inputs):
+
+```json
+{
+  "route": "fundamentals",
+  "companyfacts": "local_data/companyfacts.json",
+  "symbol": "AAA",
+  "cik": "0000000001",
+  "as_of": "2025-01-01T00:00:00Z"
+}
+```
+
+This route calls the existing dated quarterly/annual/TTM accounting and
+valuation engine. Optional `valuation`, `peers` and `valuation_history` objects
+use the contracts in [FUNDAMENTAL_RESEARCH.md](FUNDAMENTAL_RESEARCH.md). A local
+file remains explicitly unauthenticated and is not ingested as official SEC data.
+Missing inputs produce unavailable metrics. Run it with
+`atlaspm system research --file local_data/research-request.json`.
+
+The `local_specialists` route accepts exactly `route`, `tasks` and `as_of`;
+tasks use the existing specialist dispatcher contracts. The `training_panel`
+route accepts `source`, `start`, `end`, `symbols`, `features`, `availability_csv`
+and `output`, plus optional `max_rows`, `memory` and `threads`. It exports the
+existing factor gateway and dated identity evidence into a typed panel with a
+lineage sidecar, pending independent review. See
+[REVIEWED_TRAINING.md](REVIEWED_TRAINING.md) for source availability receipts,
+the six evidence categories and the exact signed admission workflow. Neither
+export nor a configuration flag certifies the data or approves training.
+
+For a custom synthetic numerical training request, use
+`atlaspm system train --synthetic --file local_data/training-request.json`.
+The object contains exactly `payload` (the existing explicitly synthetic
+training-panel contract) and `configuration` (the reviewed trainer's validated
+tabular configuration). Results and numerical artifacts use the selected
+research registry. A signed real-data request cannot be combined with synthetic
+mode or configuration overrides.
+
+An exploratory historical request contains exactly `prices_file` (a CSV under
+`local_data/`, at most 64 MiB) and `configuration` (existing walk-forward options
+such as `lookback_days`, `rebalance_days`, costs and leverage). Without explicit
+synthetic or exploratory mode, the unified backtest route refuses to bypass
+formal data admission. Numerical metrics are descriptive research results.
+
+Read-only Paper example:
+
+```sh
+atlaspm system paper --file local_data/reviewed-market-plan.json --allow-network --dedicated-session --cycles 1 --interval 65
+```
+
+The market plan uses the existing orchestrator fields `assets`,
+`available_lines`, `selection`, `move_threshold` and `enqueue_events`.
+Authentication, market-data rights and dedicated session checks still apply.
+Actual order submission remains solely in the previously reviewed,
+human-confirmed IBKR Paper workflow.
 
 Copy `.env.example` to the ignored `.env` file, populate locally authorized
 credentials and rights references, then use `--env-file .env` on doctor or
@@ -91,3 +170,8 @@ passed outside the checkout. GitHub's workstation workflow repeats regression,
 paced runtime and installed-wheel acceptance on Linux, macOS and Windows;
 inspect the current commit's job results before declaring cross-platform CI
 complete.
+
+The runtime workflow for commit `8c737d9ddb2a2f897b5abd689165d10b2bbdf5d1`
+passed on all three operating systems, including the paced workload and clean
+installed-wheel acceptance. Evidence: [GitHub run 46313144180](https://github.com/yyryang-source/AtlasPM/actions/runs/46313144180).
+This is evidence for that exact commit; later changes require fresh CI.

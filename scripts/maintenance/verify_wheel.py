@@ -49,9 +49,13 @@ def main():
             offline=json.loads(run("-m","atlaspm.cli","system","offline"))
             if offline["status"]!="OFFLINE_FIXTURE_PASS" or not all(offline["checks"].values()):
                 raise RuntimeError("WHEEL_OFFLINE_LIFECYCLE_FAILED")
-            trained=json.loads(run("-m","atlaspm.framework.trained_cycle"))
+            trained=json.loads(run("-m","atlaspm.cli","system","train","--synthetic"))
             if trained["decision"]!="SYNTHETIC_TRAINED_EVENT_TO_FEEDBACK_COMPLETE":
                 raise RuntimeError("WHEEL_TRAINED_CYCLE_FAILED")
+            replay=json.loads(run("-m","atlaspm.cli","system","backtest","--synthetic"))
+            paper=json.loads(run("-m","atlaspm.cli","system","paper","--synthetic"))
+            if replay["status"]!="SYNTHETIC_BACKTEST_COMPLETE" or paper["decision"]!="SYNTHETIC_EVENT_TO_FLAT_COMPLETE":
+                raise RuntimeError("WHEEL_UNIFIED_REPLAY_OR_PAPER_FAILED")
             integrated="OFFLINE_AND_TRAINED_CYCLE_PASS"
         for name in ("atlaspm.data.sqlite_recovery","atlaspm.data.lake_recovery","atlaspm.framework.runtime_health",
                      "atlaspm.research.current_research"):

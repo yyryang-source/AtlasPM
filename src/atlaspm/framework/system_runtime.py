@@ -31,6 +31,26 @@ FLAGS = {"live_execution_enabled": False, "broker_side_effects": False,
          "formal_training_enabled": False, "data_certified": False}
 
 
+def routes():
+    """Implemented entrypoints, distinct from operator/data/service readiness."""
+    return {
+        "setup": {"implementation": "existing_database_initialization", "network": False},
+        "doctor": {"implementation": "offline_config_and_integrity_checks", "network": False},
+        "data-sync": {"implementation": "configured_existing_source_adapters", "gate": "explicit_network_and_provider_rights"},
+        "research": {"implementation": "current_research_fundamentals_local_specialists_and_reviewed_panel_export", "network": False},
+        "train": {"implementation": "reviewed_training_or_explicit_synthetic_training", "gate": "signed_exact_dataset_admission"},
+        "backtest": {"implementation": "continuous_synthetic_or_exploratory_walk_forward", "formal_backtest_admission": False},
+        "paper": {"implementation": "synthetic_full_cycle_or_read_only_ibkr_runtime", "order_submission": False},
+        "monitor": {"implementation": "bounded_research_supervisor", "order_submission": False},
+        "offline": {"implementation": "packaged_synthetic_lifecycle_acceptance", "network": False},
+        "status": {"implementation": "heartbeat_and_queue_health", "network": False},
+        "stop": {"implementation": "existing_operator_control", "network": False},
+        "takeover": {"implementation": "existing_operator_control", "network": False},
+        "resume": {"implementation": "existing_operator_control_no_permissions_granted", "network": False},
+        "recover": {"implementation": "fenced_disclosure_job_recovery", "orders_replayed": False},
+    }
+
+
 class WorkerLease:
     """OS-owned lock: process death releases it without deleting another lock."""
     def __enter__(self):
@@ -147,6 +167,7 @@ def doctor(config):
             blockers.append("REVIEWED_UNIVERSE_REQUIRED")
     return {**FLAGS, "status": "LOCAL_CONFIGURATION_CHECK_PASS" if not blockers else "LOCAL_CONFIGURATION_BLOCKED",
             "exit_code": int(bool(blockers)), "blockers": blockers, "dependencies": dependencies,
+            "routes": routes(),
             "market_database": database, "providers": providers, "network_calls": 0,
             "local_model_connection_verified": False, "api_configuration_required": True,
             "live_data_certification_required": True, "model_validation_required": True,
@@ -156,6 +177,7 @@ def doctor(config):
 def status():
     from atlaspm.framework.runtime_health import health
     result = {**FLAGS, "status": "NOT_STARTED", "exit_code": 0, "queue": health(),
+              "routes": routes(),
               "heartbeat_is_process_liveness_proof": False}
     p = private_path(HEARTBEAT)
     if p.exists():
