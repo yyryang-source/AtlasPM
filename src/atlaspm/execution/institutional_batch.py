@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 from atlaspm.execution.institutional_gate import assess_institutional_intent
 from atlaspm.execution.institutional_ledger import build_institutional_ledger, _position
+from atlaspm.execution.order_algorithms import validate_execution_policy
 
 
 def _obj(value: Any, label: str) -> dict[str, Any]:
@@ -85,6 +86,16 @@ def propose_multi_asset_batch(
         raise ValueError("legs must be a nonempty array")
     if len(plan["legs"]) > 20:
         raise ValueError("Maximum 20 legs per proposed basket")
+    # A snapshot's liquidity cannot independently fund multiple strategy legs.
+    # Cross-leg execution/netting requires a broker-aware coordinator; reject
+    # that shape here instead of counting the same displayed size twice.
+    for execution_leg in plan["legs"]:
+        if isinstance(execution_leg, dict) and "execution" in execution_leg:
+            identifier = execution_leg.get("identifier")
+            if sum(isinstance(x, dict) and x.get("identifier") == identifier
+                   and x.get("action") in {"BUY_EQUITY", "SELL_EQUITY"}
+                   for x in plan["legs"]) != 1:
+                raise ValueError("EXECUTION_SHARED_SECURITY_LIQUIDITY_REQUIRES_NETTING")
 
     # All normalization occurs prior to evaluation; no user input is mutated.
     initial_keys = set(source_by_key)
@@ -114,6 +125,7 @@ def propose_multi_asset_batch(
     # spendable cash or a collateral margin credit.
     for i, raw_leg in enumerate(plan["legs"]):
         leg = _obj(raw_leg, f"legs[{i}]")
+        validate_execution_policy(leg)
         action = leg.get("action")
         if action not in {"BUY_EQUITY", "SELL_EQUITY", "BUY_TREASURY", "BUY_PUT", "REPAY_MARGIN"}:
             raise ValueError(f"Unsupported leg action: {action}")

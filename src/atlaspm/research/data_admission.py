@@ -8,10 +8,11 @@ def inspect_real_factors(start_month, end_month, *, memory="256MB", threads=1):
 
 
 def require_real_training_admission():
-    """No independently certified real-data admission issuer exists yet.
+    """The ordinary synthetic trainer never admits real data implicitly.
 
-    Do not accept a caller's boolean, self-authored manifest or exploratory
-    receipt as authority. Preserve the trainer's existing ValueError contract.
+    Explicit operator-reviewed training uses reviewed_training.train_reviewed
+    with exact evidence/configuration signatures, expiry and revocation. V5/V6
+    exploratory receipts and caller booleans still grant no admission here.
     """
     raise ValueError("REAL_TRAINING_DATA_NOT_APPROVED")
 

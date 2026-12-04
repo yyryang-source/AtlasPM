@@ -34,6 +34,17 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(v["observations"],7)
             self.assertAlmostEqual(v["total_return"],out["strategy_equity_indices"][k][-1]-1)
         self.assertFalse(out["live_execution_enabled"])
+        self.assertEqual(out["unavailable_methods"], {"black_litterman":"BL_SPECIFICATION_REQUIRED"})
+
+    def test_black_litterman_requires_supplied_views_and_joins_comparison(self):
+        p = self.sample()
+        with self.assertRaisesRegex(ValueError,"BL_SPECIFICATION_REQUIRED"):
+            compare(p,["black_litterman"])
+        p["optimizer"]["black_litterman"] = rolling_fixture("black_litterman")["optimizer"]["black_litterman"]
+        out = compare(p)
+        self.assertEqual(len(out["strategies"]), 8)
+        self.assertIn("black_litterman", out["strategies"])
+        self.assertEqual(out["unavailable_methods"], {})
 
     def test_missing_benchmark(self):
         p=self.sample()
