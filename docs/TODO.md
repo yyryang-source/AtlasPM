@@ -207,5 +207,6 @@
 - [ ] **P0 可复现安装与运行** — 在团队机器用干净环境安装对应 Python 可选依赖，从仓库文档启动工作台、收盘任务和 Paper 演练。检查 Windows 登录触发、权限、路径、进程重启、数据续跑与维护责任。
 - [ ] **P0 CI 回归** — 增加安装工作台、交易日历和组合依赖的专门检查，让依赖这些组件的调仓用例在 CI 中实际执行。持续覆盖日历边界、收盘拦截、草案过期、模拟 Paper 恢复、页面渲染和调仓演练。
   - `test/paper-rebalance-acceptance` 已增加 Windows 专项任务和 Streamlit 演练测试。2026-11-24 本机按专项任务命令运行，50 项全部通过。GitHub Actions 首次运行及 Paper 账户实测分别待验收。
+  - 2026-12-04 将 Windows 专项任务 `windows-paper-rebalance` 与 Streamlit 演练测试 `tests/test_rebalance_dashboard.py` 移植到基于最新 `main`（`c289a46`）的 `test/windows-paper-rebalance-ci`。本机 Windows 按专项任务命令运行（Python 3.14，workbench 依赖齐全），75 项全部通过。GitHub Actions 运行结果与 Paper 账户实测仍待验收。
 - [ ] **P1 发布与恢复** — 固化依赖版本、配置和数据库迁移步骤。验证备份、增量数据恢复、回滚前后审计记录一致，并补发版清单、异常排查步骤和维护交接。用合成数据验证权限及脱敏，真实账户输出保留在受限位置。
 - [ ] **P2 真实资金接入决策** — 只有团队明确批准后再立项。前置验收包括真实数据使用权限、券商与合规审查、已观测的 Paper 运行记录、独立安全与风控评估，以及明确的账户、限额、权限与应急负责人。
