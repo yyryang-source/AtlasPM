@@ -109,6 +109,26 @@ jobs:
           if ($report.live_execution_enabled -ne $false) { throw "Unsafe trading enabled" }
           if (-not $report.is_trained_machine_learning_model) { throw "No trained model" }
 
+  windows-paper-rebalance:
+    name: Windows Paper rebalance regression
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Install workbench dependencies
+        run: python -m pip install -e ".[workbench]"
+      - name: Test close, draft, Paper lifecycle and Streamlit
+        run: >-
+          python -X utf8 -m unittest -v
+          tests.test_market_close tests.test_rebalance_workbench
+          tests.test_ibkr_equity_snapshot tests.test_ibkr_whatif
+          tests.test_ibkr_next_day tests.test_ibkr_paper_orders
+          tests.test_rebalance_dashboard
+
   open-source-lightgbm-training:
     name: lightgbm-training (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

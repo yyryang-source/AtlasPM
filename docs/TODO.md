@@ -4,7 +4,7 @@
 
 - [x] 盘点 58 个主 CLI 子命令、独立调仓入口和辅助脚本，记录在 [FUNCTIONS.md](FUNCTIONS.md)。新增可用功能时同步更新功能清单。
 - [x] 完成调仓功能集成并提交 [PR #75](https://github.com/yyryang-source/AtlasPM/pull/75)。集成提交 `0c8f9bb` 基于 `main` 的 `69bb8ee`，本地测试 794 项通过、7 项缺少可选依赖跳过，GitHub 的 38 项检查全部通过。
-- [ ] 审核并合并 PR #75。重点核查数据审计到调仓草案的拦截、IBKR 账户状态变化和 CLI 兼容性。验收保留审查结果，并在合并后用最新 `main` 复跑工作台演练。
+- [x] [PR #75](https://github.com/yyryang-source/AtlasPM/pull/75) 已合入 `main`（`19d18a9`）。合并前复跑 49 项调仓相关回归测试，全部通过。合并后从同步的 `main` 验证工作台总览、等权与 Quant 调仓草案、持仓表和报告下载。
 
 ## 对照量化交易全流程的盘点
 
@@ -205,6 +205,10 @@
 ## 13. 部署验收与发布维护
 
 - [ ] **P0 可复现安装与运行** — 在团队机器用干净环境安装对应 Python 可选依赖，从仓库文档启动工作台、收盘任务和 Paper 演练。检查 Windows 登录触发、权限、路径、进程重启、数据续跑与维护责任。
-- [ ] **P0 CI 回归** — 增加安装工作台、交易日历和组合依赖的专门检查，让依赖这些组件的调仓用例在 CI 中实际执行。持续覆盖日历边界、收盘拦截、草案过期、模拟 Paper 恢复、页面渲染和调仓演练。
+- [x] **P0 CI 回归** — 增加安装工作台、交易日历和组合依赖的专门检查，让依赖这些组件的调仓用例在 CI 中实际执行。持续覆盖日历边界、收盘拦截、草案过期、模拟 Paper 恢复、页面渲染和调仓演练。
+  - `test/paper-rebalance-acceptance` 已增加 Windows 专项任务和 Streamlit 演练测试。2026-11-24 本机按专项任务命令运行，50 项全部通过。GitHub Actions 首次运行及 Paper 账户实测分别待验收。
+  - 2026-12-04 将 Windows 专项任务 `windows-paper-rebalance` 与 Streamlit 演练测试 `tests/test_rebalance_dashboard.py` 移植到基于最新 `main`（`c289a46`）的 `test/windows-paper-rebalance-ci`。本机 Windows 按专项任务命令运行（Python 3.14，workbench 依赖齐全），75 项全部通过。
+  - 2026-12-04 GitHub Actions 验收通过：[Python checks #1924](https://github.com/yyryang-source/AtlasPM/actions/runs/47245891674) 全部 15 项任务绿色。`windows-paper-rebalance` 在 Windows 上实际执行收盘拦截、草案过期、Paper 生命周期恢复与 Streamlit 页面渲染和调仓演练；`paper-order-safety`（ubuntu/windows）安装 calendar+workbench 依赖跑 Paper 订单生命周期；`full-optional-dependencies` 安装全部可选依赖完整执行 1300+ 项测试（含日历边界）。Paper 账户实测属第 7 节团队验收，仍待人工完成。
+  - 2026-12-04 `ai-research.yml` 全依赖发布门禁（Windows Python 3.14）补装 `workbench` 依赖组：此前该门禁缺 streamlit，新增的 Streamlit 演练测试在其中被跳过并按“任何跳过即失败”规则拦截；补装后演练测试在门禁中实际执行。
 - [ ] **P1 发布与恢复** — 固化依赖版本、配置和数据库迁移步骤。验证备份、增量数据恢复、回滚前后审计记录一致，并补发版清单、异常排查步骤和维护交接。用合成数据验证权限及脱敏，真实账户输出保留在受限位置。
 - [ ] **P2 真实资金接入决策** — 只有团队明确批准后再立项。前置验收包括真实数据使用权限、券商与合规审查、已观测的 Paper 运行记录、独立安全与风控评估，以及明确的账户、限额、权限与应急负责人。
