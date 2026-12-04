@@ -212,6 +212,7 @@
 ## 13. 部署验收与发布维护
 
 - [ ] **P0 可复现安装与运行** — 在团队机器用干净环境安装对应 Python 可选依赖，从仓库文档启动工作台、收盘任务和 Paper 演练。检查 Windows 登录触发、权限、路径、进程重启、数据续跑与维护责任。
+  - 2026-12-04 本机预验证（非团队机器验收）：在临时目录用 Python 3.14.7 创建全新 venv，按 README 命令 `pip install -e ".[ml,native,calendar,workbench,market]"` 安装成功，`atlaspm`、`streamlit`、`pandas_market_calendars`、`yfinance`、`lightgbm`、`scipy` 全部可导入；`atlaspm.cli --help` 与 `analyze --file examples\portfolio.json` 正常退出；干净环境执行 README 的 `unittest discover -s tests`，1320 项全部通过（108 跳过，与仓库 .venv 结果一致）；按 README 以 `streamlit run .\src\atlaspm\research_dashboard.py --server.headless true` 启动工作台，3 秒内返回 HTTP 200；`python -m atlaspm.monitoring.paper_status report` 对 `local_data` 既有演练数据正确输出聚合报告。偏差记录：本机仅有 Python 3.14（README 示例为 `py -3.13`），CI 已覆盖 3.12/3.13/3.14。团队机器上的 Windows 登录触发、权限、路径、进程重启、数据续跑与维护责任检查仍待人工完成，故本项不勾选。
 - [x] **P0 CI 回归** — 增加安装工作台、交易日历和组合依赖的专门检查，让依赖这些组件的调仓用例在 CI 中实际执行。持续覆盖日历边界、收盘拦截、草案过期、模拟 Paper 恢复、页面渲染和调仓演练。
   - `test/paper-rebalance-acceptance` 已增加 Windows 专项任务和 Streamlit 演练测试。2026-11-24 本机按专项任务命令运行，50 项全部通过。GitHub Actions 首次运行及 Paper 账户实测分别待验收。
   - 2026-12-04 将 Windows 专项任务 `windows-paper-rebalance` 与 Streamlit 演练测试 `tests/test_rebalance_dashboard.py` 移植到基于最新 `main`（`c289a46`）的 `test/windows-paper-rebalance-ci`。本机 Windows 按专项任务命令运行（Python 3.14，workbench 依赖齐全），75 项全部通过。
