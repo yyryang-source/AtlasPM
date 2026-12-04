@@ -14,7 +14,9 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from atlaspm.execution.ibkr_paper_orders import PaperTransport, cancel, main, reconcile, submit, _paper_order_notional, _check_paper_batch
+from atlaspm.execution.ibkr_paper_orders import (
+    PaperTransport, cancel, main, post_fill_risk, reconcile, submit, _paper_order_notional, _check_paper_batch,
+)
 from atlaspm.execution.close_drafts import draft_after_close
 from atlaspm.execution.ibkr_next_day import next_day_review
 from atlaspm.execution.market_close import prepare_close
@@ -535,7 +537,74 @@ class PaperLifecycleTests(unittest.TestCase):
         gateway.trades = [self.fill(20, "1.00") | {
             "order_ref": ticket["cOID"], "price": "100.05", "trade_time_r": int(next_day.timestamp() * 1000),
         }]
-        self.assertEqual(reconcile(gateway, self.journal, fresh_id, self.account)["status"], "matched")
+        reconciled = reconcile(gateway, self.journal, fresh_id, self.account, report=store.get(fresh_id))
+        self.assertEqual(reconciled["status"], "matched")
+        self.assertEqual(reconciled["post_fill_risk"]["status"], "ok")
+        self.assertTrue(all(item["passed"] for item in reconciled["post_fill_risk"]["checks"]))
+        self.assertEqual(self.journal.get(fresh_id)["reconciliation"]["post_fill_risk"]["status"], "ok")
+
+
+class PostFillRiskTests(unittest.TestCase):
+    def report(self, draft=None, policy=None):
+        base = {"top": 4, "allocation": "equal", "invested_fraction": .60, "max_weight": .30,
+                "turnover_limit": .75, "shock": .20, "max_stress_loss": .15, "fee_buffer_bps": 10}
+        rows = [{"symbol": "XYZ", "side": "BUY", "shares": 20, "reference_close": 100.0,
+                 "notional": 2002.0, "fee_buffer": 2.002, "limit_price": 100.1}] if draft is None else draft
+        return {"policy": base if policy is None else policy, "draft": rows}
+
+    def batch(self, orders=(), fills=()):
+        return {"orders": list(orders), "fills": list(fills)}
+
+    def order(self, state="working", side="BUY", quantity=20, price=100.1, symbol="XYZ", client_id="ATL-c"):
+        return {"client_id": client_id, "symbol": symbol, "state": state,
+                "ticket": {"side": side, "quantity": quantity, "price": price}}
+
+    def snapshot(self, positions=None, cash=7998.0):
+        return {"positions": {"XYZ": 20} if positions is None else dict(positions),
+                "total_cash": cash, "captured_at": "2026-12-04T20:05:00+00:00"}
+
+    def checks(self, result):
+        return {item["name"]: item for item in result["checks"]}
+
+    def test_matched_account_within_limits_is_ok(self):
+        result = post_fill_risk(self.batch(), self.snapshot(), self.report())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["equity"], 10000.0)
+        self.assertEqual(result["open_buy_notional"], 0.0)
+        self.assertEqual(result["evaluated_at"], "2026-12-04T20:05:00+00:00")
+        self.assertTrue(all(item["passed"] for item in result["checks"]))
+
+    def test_observed_concentration_breach_is_reported(self):
+        result = post_fill_risk(self.batch(), self.snapshot(positions={"XYZ": 50}, cash=4995.0), self.report())
+        self.assertEqual(result["status"], "breach")
+        checks = self.checks(result)
+        self.assertFalse(checks["成交后单股集中度"]["passed"])
+        self.assertTrue(checks["成交后总股票敞口"]["passed"])
+        self.assertTrue(checks["成交后挂单敞口与现金"]["passed"])
+        self.assertTrue(checks["成交后下跌压力测试"]["passed"])
+
+    def test_open_buy_exposure_requires_observed_cash(self):
+        fills = [{"client_id": "ATL-c", "symbol": "XYZ", "side": "BUY", "shares": 10,
+                  "price": 100.05, "commission": .5}]
+        batch = self.batch([self.order(state="partial")], fills)
+        result = post_fill_risk(batch, self.snapshot(positions={"XYZ": 10}, cash=10.0), self.report())
+        self.assertEqual(result["status"], "breach")
+        self.assertFalse(self.checks(result)["成交后挂单敞口与现金"]["passed"])
+        self.assertAlmostEqual(result["open_buy_notional"], 10 * 100.1)
+        ok = post_fill_risk(self.batch([self.order(state="working", side="SELL", client_id="ATL-s")]),
+                            self.snapshot(), self.report())
+        self.assertEqual(ok["status"], "ok")
+        self.assertEqual(ok["open_buy_notional"], 0.0)
+
+    def test_missing_cash_or_marks_keeps_evaluation_honest(self):
+        result = post_fill_risk(self.batch(), self.snapshot(cash=None), self.report())
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertEqual(result["checks"], [])
+        result = post_fill_risk(self.batch(), self.snapshot(positions={"XYZ": 20, "ABC": 5}), self.report())
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertEqual(result["missing_marks"], ["ABC"])
+        result = post_fill_risk(self.batch(), self.snapshot(), self.report(policy={}))
+        self.assertEqual(result["status"], "insufficient_data")
 
 
 class PaperSubmissionGuardTests(unittest.TestCase):

@@ -228,7 +228,7 @@ def show_paper_error(error: Exception) -> None:
              if isinstance(error, GatewayHTTPError) and error.status == 401 else str(error))
 
 
-def render_paper_batch(root: Path, journal: PaperJournal, batch: dict) -> None:
+def render_paper_batch(root: Path, journal: PaperJournal, batch: dict, report: dict | None = None) -> None:
     labels = {
         "not_sent": "未发送", "sending": "等待回执", "working": "挂单中", "partial": "部分成交",
         "filled": "已成交", "cancel_requested": "撤单已请求", "cancel_unknown": "撤单待核实",
@@ -253,6 +253,17 @@ def render_paper_batch(root: Path, journal: PaperJournal, batch: dict) -> None:
         status = {"pending": "待对账", "matched": "资金与持仓一致", "mismatch": "对账差异"}[reconciliation["status"]]
         st.caption(f"{status} · {eastern_time(reconciliation['observed_at'])}")
         st.write({"现金差额": reconciliation["cash_difference"], "持仓差额": reconciliation["position_differences"]})
+        risk = reconciliation.get("post_fill_risk")
+        if risk:
+            risk_label = {"ok": "成交后风险复核通过", "breach": "成交后风险复核发现突破",
+                          "insufficient_data": "成交后风险复核数据不足"}.get(risk["status"], risk["status"])
+            st.caption(f"{risk_label} · {eastern_time(risk['evaluated_at'])}")
+            if risk["status"] == "breach":
+                st.warning("最新仓位或资金超出已审策略限额，新批次将在提交前复核中被拦截。")
+            if risk["checks"]:
+                st.dataframe([{"检查": item["name"], "通过": "是" if item["passed"] else "否",
+                               "明细": json.dumps(item["detail"], ensure_ascii=False)}
+                              for item in risk["checks"]], hide_index=True)
         st.download_button("下载对账 JSON", json.dumps(reconciliation, ensure_ascii=False, indent=2),
                            file_name=f"paper-reconciliation-{batch['id'][:10]}.json", mime="application/json")
         if reconciliation["status"] == "matched":
@@ -266,7 +277,7 @@ def render_paper_batch(root: Path, journal: PaperJournal, batch: dict) -> None:
         try:
             with st.spinner("正在查询券商订单、成交、持仓和资金"):
                 transport, account = connect_paper_gateway(root, url, ca, LocalGatewayTransport)
-                reconcile(transport, journal, batch["id"], account)
+                reconcile(transport, journal, batch["id"], account, report=report)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             show_paper_error(exc)
         else:
@@ -482,7 +493,7 @@ def render() -> None:
             journal = PaperJournal(store.path)
             batch = journal.get(report["id"])
             if batch is not None:
-                render_paper_batch(root, journal, batch)
+                render_paper_batch(root, journal, batch, report=report)
         with st.expander("查看运行报告"):
             st.download_button("下载 JSON 报告", json.dumps(report, ensure_ascii=False, indent=2),
                                file_name=f"rebalance-{run[:10]}.json", mime="application/json")
