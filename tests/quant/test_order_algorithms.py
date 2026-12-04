@@ -245,6 +245,15 @@ class ExecutionPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CONFLICTING_QUOTE_ID"):
             self.replay()
 
+    def test_duplicate_old_quote_cannot_roll_back_portfolio_risk_marks(self):
+        first = self.quote(0, 1000, bid=300.4, ask=300.5, last=300.45)
+        self.quote(1, 1000, bid=299.6, ask=299.7, last=299.65)
+        prefix = self.replay()
+        self.event("MATCH", 2, quote=copy.deepcopy(first["quote"]))
+        result = self.replay()
+        self.assertEqual(result["execution_quote_risk_checks"], prefix["execution_quote_risk_checks"])
+        self.assertEqual(result["audit_events"][-1]["execution_estimate"]["reason"], "QUOTE_ALREADY_CONSUMED")
+
     def test_old_ledger_and_price_anomalies_never_authorize_matching(self):
         self.quote(0, 1000)
         self.quote(10, 1100)

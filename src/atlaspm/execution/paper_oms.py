@@ -405,7 +405,7 @@ def replay_paper_orders(
             if set(e) != {"event_id", "sequence", "timestamp", "type", "leg_id", "quote"}:
                 raise ValueError("EXECUTION_MATCH_EVENT_CONTRACT")
             execution_estimate = match_execution_order(leg, state, e["quote"], timestamp)
-            if execution_estimate.get("reason") != "WINDOW_EXPIRED":
+            if execution_estimate.get("reason") not in {"WINDOW_EXPIRED", "QUOTE_ALREADY_CONSUMED"}:
                 elapsed = (timestamp - valuation_at).total_seconds()
                 oldest = max(plan["broker_snapshot"]["data_age_seconds"],
                              plan["basket_preview"]["age_seconds"],
