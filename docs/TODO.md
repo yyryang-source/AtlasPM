@@ -209,5 +209,6 @@
   - `test/paper-rebalance-acceptance` 已增加 Windows 专项任务和 Streamlit 演练测试。2026-11-24 本机按专项任务命令运行，50 项全部通过。GitHub Actions 首次运行及 Paper 账户实测分别待验收。
   - 2026-12-04 将 Windows 专项任务 `windows-paper-rebalance` 与 Streamlit 演练测试 `tests/test_rebalance_dashboard.py` 移植到基于最新 `main`（`c289a46`）的 `test/windows-paper-rebalance-ci`。本机 Windows 按专项任务命令运行（Python 3.14，workbench 依赖齐全），75 项全部通过。
   - 2026-12-04 GitHub Actions 验收通过：[Python checks #1924](https://github.com/yyryang-source/AtlasPM/actions/runs/47245891674) 全部 15 项任务绿色。`windows-paper-rebalance` 在 Windows 上实际执行收盘拦截、草案过期、Paper 生命周期恢复与 Streamlit 页面渲染和调仓演练；`paper-order-safety`（ubuntu/windows）安装 calendar+workbench 依赖跑 Paper 订单生命周期；`full-optional-dependencies` 安装全部可选依赖完整执行 1300+ 项测试（含日历边界）。Paper 账户实测属第 7 节团队验收，仍待人工完成。
+  - 2026-12-04 `ai-research.yml` 全依赖发布门禁（Windows Python 3.14）补装 `workbench` 依赖组：此前该门禁缺 streamlit，新增的 Streamlit 演练测试在其中被跳过并按“任何跳过即失败”规则拦截；补装后演练测试在门禁中实际执行。
 - [ ] **P1 发布与恢复** — 固化依赖版本、配置和数据库迁移步骤。验证备份、增量数据恢复、回滚前后审计记录一致，并补发版清单、异常排查步骤和维护交接。用合成数据验证权限及脱敏，真实账户输出保留在受限位置。
 - [ ] **P2 真实资金接入决策** — 只有团队明确批准后再立项。前置验收包括真实数据使用权限、券商与合规审查、已观测的 Paper 运行记录、独立安全与风控评估，以及明确的账户、限额、权限与应急负责人。
