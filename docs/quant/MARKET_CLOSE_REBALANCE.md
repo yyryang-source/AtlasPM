@@ -96,4 +96,17 @@ try {
 
 订单从列表消失、且已有券商单号时，对账会尝试单笔状态查询。缓存若提供终态，需核对账户、合约、股数、下单时间及两次观测，以确认属于当前批次。券商无法提供该旧单状态时保持待核实，可继续核对成交。撤单需要在本次查询中观察到仍在工作的订单。 [IBKR 单笔订单状态](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/order-monitoring/order-status)
 
+## Paper 应急操作
+
+行情、Gateway 或账户出现异常时，先停止该账户的新单，再核对与撤单。`stop` 与 `resume` 都要求显式原因（1 至 256 字符），随时间戳持久化在 `local_data/rebalance/workbench.sqlite3`。停止只拦截新批次与新订单，不影响已发出的订单，对账和撤单仍然可用。
+
+```powershell
+.\.venv\Scripts\python.exe -m atlaspm.execution.ibkr_paper_orders stop --account $paperAccountId --reason "行情异常，停止新单"
+.\.venv\Scripts\python.exe -m atlaspm.execution.ibkr_paper_orders resume --account $paperAccountId --confirm-run $paperAccountId --reason "对账完成，恢复受理新批次"
+```
+
+`resume` 要求 `--confirm-run` 精确等于 Paper 账户，且该账户所有批次均已终态、对账为 matched、没有待核实回执。存在未查清的回执或对账差异时恢复会被拒绝，需先用 `reconcile` 核对、必要时用 `cancel` 撤单后再重试。
+
+重试去重由确定性客户订单号（`ATL-` 前缀加运行、合约、方向、股数与限价的摘要）和日志主键约束保证：同一账户同一交易日只登记一个批次，重复提交按已登记拒绝。四类故障场景的行为：断网时 `reconcile --watch` 持续轮询，重新连接后接着核对同一批订单；Gateway 会话过期时每次认领与下单前重新验证 Paper 会话，验证失败的订单保持待核实而不重发；发单回执超时或丢失时订单标记为 unknown 并阻止同账户新批次，由成交记录和单笔状态查询恢复终态；日志随仓库数据持久化，进程重启后按既有记录继续对账。无法确认终态的订单保留记录与观测时间，任何新批次、重发或冲突状态写入都会被阻断。
+
 对账用客户订单号关联券商回执，以成交编号去重，核对成交方向、价格、数量、佣金与当前现金和持仓。撤单请求仍在等待终态时，后续挂单观察只补入成交信息。跨交易日尚未查清的提交或撤单回执会阻止同一账户发送新批次。支持追加 `--output local_data\rebalance\paper_reconciliation.json` 保存核对结果。报价、单号、成交和撤单状态从本地 SQLite 日志读给审核台。Paper 路径已用合成 Gateway 响应验证，实际登录、Brokerage API 返回字段和行情权限仍需要账户实测。 [IBKR 订单](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/order-monitoring/live-orders) · [成交](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/order-monitoring/trades) · [撤单](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/orders/cancel-order) · [待验收任务](../TODO.md#7-收盘调仓与审核)
