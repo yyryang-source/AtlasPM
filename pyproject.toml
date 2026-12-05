@@ -43,6 +43,34 @@ where = ["src"]
 [tool.setuptools.package-data]
 "atlaspm.testing_fixtures" = ["*.json"]
 
+[dependency-groups]
+dev = ["build==1.6.1", "ruff==0.17.6", "setuptools==84.2.1", "wheel==0.48.0"]
+
+# Release lock targets; core package metadata remains independent of this matrix.
+# Keep this policy and the lock together; see docs/DEPENDENCIES.md.
+[tool.uv]
+required-version = "==0.13.12"
+exclude-newer = "2026-12-02T23:59:59Z"
+environments = [
+    "implementation_name == 'cpython' and python_version < '3.15' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "implementation_name == 'cpython' and python_version < '3.15' and sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "implementation_name == 'cpython' and python_version < '3.15' and sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+required-environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+build-constraint-dependencies = ["setuptools==84.2.1", "wheel==0.48.0", "packaging==26.4"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 # Stage 3: internal code must import canonical modules, not module-object shims.
 # The permanent CI Ruff job enforces these rules; run locally with:
 #   python -m ruff check src/atlaspm --select F401,F841,TID251
