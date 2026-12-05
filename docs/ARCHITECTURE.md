@@ -2,6 +2,43 @@
 
 AtlasPM is a **local-first research toolkit**, not a production trading service. It is organized as one Python package plus a Windows-friendly CLI.
 
+## Integrated workstation flow
+
+```mermaid
+flowchart TD
+    C[Unified TOML and local environment] --> W[Bounded runtime and operator controls]
+    W --> G[Existing provider adapters and Data Gateway]
+    G --> Q[Quality, identity, availability and lineage checks]
+    Q --> R[Structured numerical research and evidence inbox]
+    Q --> D[Bounded factor panel export]
+    D --> A[Exact-data independent signed review]
+    A --> T[Existing numerical training kernel and artifact registry]
+    T --> P[Held-out predictions and model evaluation]
+    R --> U[Single Unified Alpha AI evidence synthesis]
+    P --> U
+    U --> O[Opportunity and portfolio proposal]
+    O --> V[Independent risk veto]
+    V --> S[Existing synthetic OMS and quote execution policies]
+    S --> L[Fill, cash, positions, exit and settlement reconciliation]
+    L --> F[Matured prediction error and research tasks]
+    F --> A
+    B[Separately authorized IBKR Paper workflow] --> I[Broker journal and reconciliation]
+```
+
+The graph describes implemented interfaces and fixture integration, not an
+automatic production approval chain. The trained fixture actually fits and
+reloads estimators and follows the numerical portfolio/OMS feedback path.
+Reviewed external-data fitting remains scoped to an exact dataset/configuration;
+it does not admit a live model feed or authorize the downstream broker. The
+single central AI never owns order submission. Existing independent risk and
+the separately authorized Paper workflow retain their vetoes and boundaries.
+
+`atlaspm system` routes setup, diagnostics, source sync, structured research,
+training, replay, offline Paper, monitoring and recovery into existing modules.
+No second portfolio or order database is introduced. The worker uses OS locking,
+bounded queues/leases, heartbeat, backoff, between-call resource checks and
+rotating logs. These are workstation controls, not hard OS/GPU isolation.
+
 ```text
 src/atlaspm/
   cli.py                 # public command interface, JSON/error handling
@@ -35,8 +72,9 @@ changing their algorithms; new code should use canonical domain imports.
 The [standard quantitative trading architecture](QUANT_WORKFLOW.md) now maps
 **Data → Alpha → Validation → Equity/Options/Bonds → Portfolio & Hedging →
 Pretrade Gate → Synthetic OMS → Monitoring & Research Feedback**.
-The `atlaspm.framework` registry is read-only and does not imply any missing
-asset engine, broker permission, or production execution has been implemented.
+The architecture registry is read-only; the framework's runtime and lifecycle
+modules also execute explicitly selected bounded research work. An inspected
+stage name does not imply broker permission or production acceptance.
 
 ## Research flow
 
