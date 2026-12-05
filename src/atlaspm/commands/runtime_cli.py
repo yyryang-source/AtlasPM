@@ -24,7 +24,7 @@ def register_parsers(sub):
     p.add_argument("--synthetic", action="store_true", help="Explicit synthetic train/backtest/Paper exercise")
     p.add_argument("--exploratory", action="store_true", help="Historical walk-forward without formal backtest approval")
     p.add_argument("--registry", default="local_data/research_registry.sqlite3")
-    p.add_argument("--request-id", help="Exact independently approved data-training request")
+    p.add_argument("--request-id", help="Exact independently approved training or backtest request; scope must match the action")
     p.add_argument("--as-of", help="Current-research observation cutoff; file requests carry their own cutoff")
     p.add_argument("--dedicated-session", action="store_true", help="Confirm exclusive IBKR Paper research session")
     p.add_argument("--cycles", type=int, help="Override bounded monitor or Paper cycle count")
@@ -106,6 +106,11 @@ def _train(args):
 
 
 def _backtest(args, config):
+    if args.request_id:
+        if args.synthetic or args.exploratory or args.file is not None:
+            raise ValueError("SYSTEM_REVIEWED_BACKTEST_CANNOT_OVERRIDE_SIGNED_REQUEST")
+        from atlaspm.research.reviewed_backtest import run_reviewed
+        return {**run_reviewed(registry_path=args.registry, request_id=args.request_id), "exit_code": 0}
     if args.synthetic:
         from atlaspm.framework.continuous_simulation import continuous, synthetic_fixture
         request = _read(args.file) if args.file is not None else {"payload": synthetic_fixture(), "weights": {"m1": 2, "m2": 1}}
@@ -162,7 +167,7 @@ def _paper(args, config):
 
 def _validate_options(args):
     scopes = {"file": {"research", "train", "backtest", "paper"}, "synthetic": {"train", "backtest", "paper"},
-              "exploratory": {"backtest"}, "request_id": {"train"}, "as_of": {"research"},
+              "exploratory": {"backtest"}, "request_id": {"train", "backtest"}, "as_of": {"research"},
               "dedicated_session": {"paper"}, "cycles": {"monitor", "paper"}, "interval": {"monitor", "paper"}}
     for key, actions in scopes.items():
         value = getattr(args, key, None)
@@ -173,7 +178,7 @@ def _validate_options(args):
         raise ValueError("SYSTEM_SYNTHETIC_MODE_FORBIDS_NETWORK_OR_SESSION_OPTINS")
     if args.file is not None and args.as_of:
         raise ValueError("SYSTEM_FILE_REQUEST_OWNS_AS_OF")
-    if args.action == "train":
+    if args.action == "train" or (args.action == "backtest" and args.request_id):
         from atlaspm.research.training_registry import local_path
         local_path(args.registry)
     if args.output:

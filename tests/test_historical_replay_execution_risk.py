@@ -1,5 +1,4 @@
 import unittest
-from copy import deepcopy
 
 from atlaspm.engine.replay import replay
 from atlaspm.engine.replay_margin import margin_stress
@@ -43,6 +42,52 @@ class ExecutionTests(unittest.TestCase):
         del p["sessions"][0]["volume"]
         with self.assertRaises(ValueError):
             replay(p)
+
+
+class CashPretradeRiskTests(unittest.TestCase):
+    def test_each_cash_buy_includes_costs_in_gross_and_stress_bounds(self):
+        for policy_enabled in (False, True):
+            for gross_cap, stress_cap in ((.8, .25), (1., .13)):
+                with self.subTest(execution_policy=policy_enabled, gross=gross_cap, stress=stress_cap):
+                    p=fixture()
+                    p.update(initial_cash=10000, cash_reserve=.01, fee_bps=100, slippage_bps=100,
+                             top_k=1, rebalance_sessions=1,
+                             risk_policy={"max_gross_leverage":gross_cap,"equity_shock":.2,
+                                          "max_stress_loss_fraction":stress_cap})
+                    for row in p["sessions"]:
+                        row["open"]={"AAA":10.,"BBB":10.}
+                        row["close"]={"AAA":10.,"BBB":10.}
+                        row["volume"]={"AAA":1000000,"BBB":1000000}
+                    if policy_enabled:
+                        p["execution_policy"]={"max_participation":.25,"impact_bps_at_full_participation":500.,"fill_fraction":1.}
+                    out=replay(p)
+                    limit=min(gross_cap,stress_cap/.2)
+                    first=out["trades"][0]
+                    # Without costs the cap is limit*1000 shares. Actual fees,
+                    # slippage and impact consume equity before this order can
+                    # be admitted; waiting for a close halt would fail here.
+                    self.assertLess(first["shares"],int(limit*1000))
+                    self.assertGreater(first["shares"],0)
+                    self.assertFalse(out["risk_halt_latched"])
+                    self.assertTrue(all(not e["breaches"] for e in out["risk_audit"]))
+                    self.assertTrue(all(e["gross_to_equity"]<=gross_cap+1e-9 and
+                                        e["stress_loss_fraction"]<=stress_cap+1e-9 for e in out["risk_audit"]))
+                    if policy_enabled:
+                        self.assertIn("pretrade_risk_quantity_cap",out["orders"][0])
+                    self.assertAlmostEqual(out["curve"][-1]["equity"]-10000,
+                        sum(r["overnight_pnl"]+r["intraday_pnl"]-r["trade_cost"] for r in out["curve"]))
+
+    def test_risk_limited_buys_do_not_prevent_liquidation(self):
+        p=fixture()
+        p.update(initial_cash=10000,cash_reserve=.1,fee_bps=100,slippage_bps=100,
+                 top_k=1,rebalance_sessions=1,risk_policy={"max_gross_leverage":.9},
+                 position_lifecycle={"stop_loss":.1,"take_profit":2.,"max_holding_sessions":1,"exit_scope":"position"})
+        for row in p["sessions"]:
+            row["open"]={"AAA":10.,"BBB":10.}
+            row["close"]={"AAA":10.,"BBB":10.}
+        out=replay(p)
+        self.assertTrue(any(t["side"]=="SELL" for t in out["trades"]))
+        self.assertTrue(any(e["kind"]=="POSITION_EXIT_FILLED" for e in out["position_lifecycle_audit"]))
 
 
 class PositionExitTests(unittest.TestCase):

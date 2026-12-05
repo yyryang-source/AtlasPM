@@ -33,6 +33,16 @@ SHA=re.compile(r"[a-f0-9]{64}")
 SID=re.compile(r"(?:conid:[1-9][0-9]{0,18}|ISIN:[A-Z]{2}[A-Z0-9]{10})")
 
 
+@dataclass(frozen=True)
+class AdmissionScope:
+    schema: str
+    trust_prefix: str
+    purpose: str
+
+
+TRAINING_SCOPE=AdmissionScope(SCHEMA,"ATLASPM_DATA", "training_only_no_model_promotion_or_execution")
+
+
 def _identity(value):
     if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}",value):
         raise ValueError("DATA_REVIEW_IDENTITY_REQUIRED")
@@ -174,31 +184,33 @@ def request_admission(*,registry_path,dataset_path,config,evidence,requester):
             "training_data_authorized":False,"source_authenticity_verified_by_software":False}
 
 
-def _request(con,request_id):
+def _request(con,request_id,*,_scope=TRAINING_SCOPE):
     if not isinstance(request_id,str) or not SHA.fullmatch(request_id):
         raise ValueError("DATA_REVIEW_REQUEST_ID")
     row=con.execute("SELECT body_json FROM data_training_requests WHERE request_id=?",(request_id,)).fetchone()
     if row is None:
         raise ValueError("DATA_REVIEW_REQUEST_NOT_FOUND")
     body=_json(row[0])
-    if digest(body)!=request_id or body.get("schema")!=SCHEMA or body.get("config_sha256")!=digest(body["config"]):
+    if digest(body)!=request_id or body.get("schema")!=_scope.schema or body.get("purpose")!=_scope.purpose or body.get("config_sha256")!=digest(body["config"]):
         raise ValueError("DATA_REVIEW_REQUEST_INTEGRITY")
     return body
 
 
-def _trust(reviewer):
-    configured=os.environ.get("ATLASPM_DATA_REVIEWER","")
-    secret=os.environ.get("ATLASPM_DATA_REVIEW_KEY","")
+def _trust(reviewer,*,_scope=TRAINING_SCOPE):
+    configured=os.environ.get(_scope.trust_prefix+"_REVIEWER","")
+    secret=os.environ.get(_scope.trust_prefix+"_REVIEW_KEY","")
     if reviewer!=configured or not SHA.fullmatch(secret):
         raise ValueError("DATA_REVIEW_TRUST_ROOT_NOT_CONFIGURED")
     return bytes.fromhex(secret)
 
 
-def _signature(body):
-    return hmac.new(_trust(body["reviewer"]),canonical(body).encode("utf-8"),hashlib.sha256).hexdigest()
+def _signature(body,*,_scope=TRAINING_SCOPE):
+    if body.get("schema")!=_scope.schema:
+        raise ValueError("DATA_REVIEW_SCOPE_MISMATCH")
+    return hmac.new(_trust(body["reviewer"],_scope=_scope),canonical(body).encode("utf-8"),hashlib.sha256).hexdigest()
 
 
-def _reviews(con,request_id,request):
+def _reviews(con,request_id,request,*,_scope=TRAINING_SCOPE):
     previous=request_id
     events=[]
     for sequence,raw,signature,sha in con.execute("SELECT sequence,body_json,signature,event_sha256 FROM data_training_reviews WHERE request_id=? ORDER BY sequence",(request_id,)):
@@ -206,7 +218,7 @@ def _reviews(con,request_id,request):
         if (sequence!=len(events)+1 or body.get("request_id")!=request_id
             or body.get("previous_event_sha256")!=previous or digest([body,signature])!=sha
             or body.get("reviewer")==request["requester"]
-            or not isinstance(signature,str) or not hmac.compare_digest(_signature(body),signature)):
+            or not isinstance(signature,str) or not hmac.compare_digest(_signature(body,_scope=_scope),signature)):
             raise ValueError("DATA_REVIEW_EVENT_INTEGRITY")
         action=body.get("decision")
         prior=events[-1]["body"]["decision"] if events else "REQUEST"
@@ -217,7 +229,7 @@ def _reviews(con,request_id,request):
     return events
 
 
-def review_template(*,registry_path,request_id,reviewer,decision,reason,valid_days=7):
+def review_template(*,registry_path,request_id,reviewer,decision,reason,valid_days=7,_scope=TRAINING_SCOPE):
     reviewer=_identity(reviewer)
     if decision not in {"APPROVE","REJECT","REVOKE"} or not isinstance(reason,str) or not 8<=len(reason)<=1000:
         raise ValueError("DATA_REVIEW_DECISION_AND_REASON_REQUIRED")
@@ -225,19 +237,19 @@ def review_template(*,registry_path,request_id,reviewer,decision,reason,valid_da
         raise ValueError("DATA_REVIEW_MAX_30_DAY_VALIDITY")
     with closing(_connect(local_path(registry_path))) as con:
         _tables(con)
-        request=_request(con,request_id)
-        events=_reviews(con,request_id,request)
+        request=_request(con,request_id,_scope=_scope)
+        events=_reviews(con,request_id,request,_scope=_scope)
     now=datetime.now(UTC)
-    return {"schema":SCHEMA,"request_id":request_id,"reviewer":reviewer,"decision":decision,"reason":reason,
+    return {"schema":_scope.schema,"request_id":request_id,"reviewer":reviewer,"decision":decision,"reason":reason,
             "issued_at":now.isoformat(),"expires_at":(now+timedelta(days=valid_days)).isoformat(),
             "previous_event_sha256":events[-1]["event_sha256"] if events else request_id,
             "accepted_evidence_roles":sorted(EVIDENCE_ROLES) if decision=="APPROVE" else []}
 
 
-def record_review(*,registry_path,review,signature):
+def record_review(*,registry_path,review,signature,_scope=TRAINING_SCOPE):
     fields={"schema","request_id","reviewer","decision","reason","issued_at","expires_at",
             "previous_event_sha256","accepted_evidence_roles"}
-    if not isinstance(review,dict) or set(review)!=fields or review["schema"]!=SCHEMA:
+    if not isinstance(review,dict) or set(review)!=fields or review["schema"]!=_scope.schema:
         raise ValueError("DATA_REVIEW_SCHEMA")
     _identity(review["reviewer"])
     if not isinstance(review["reason"],str) or not 8<=len(review["reason"])<=1000:
@@ -247,7 +259,7 @@ def record_review(*,registry_path,review,signature):
     now=datetime.now(UTC)
     if not issued<=now<expires or expires-issued>timedelta(days=30):
         raise ValueError("DATA_REVIEW_EXPIRED_OR_FUTURE")
-    if not isinstance(signature,str) or not SHA.fullmatch(signature) or not hmac.compare_digest(signature,_signature(review)):
+    if not isinstance(signature,str) or not SHA.fullmatch(signature) or not hmac.compare_digest(signature,_signature(review,_scope=_scope)):
         raise ValueError("DATA_REVIEW_SIGNATURE_INVALID")
     roles=sorted(EVIDENCE_ROLES) if review["decision"]=="APPROVE" else []
     if review["accepted_evidence_roles"]!=roles:
@@ -255,10 +267,10 @@ def record_review(*,registry_path,review,signature):
     with closing(_connect(local_path(registry_path))) as con,con:
         con.execute("BEGIN IMMEDIATE")
         _tables(con)
-        request=_request(con,review["request_id"])
+        request=_request(con,review["request_id"],_scope=_scope)
         if review["reviewer"]==request["requester"]:
             raise ValueError("DATA_REVIEW_SELF_APPROVAL_FORBIDDEN")
-        events=_reviews(con,review["request_id"],request)
+        events=_reviews(con,review["request_id"],request,_scope=_scope)
         sha=digest([review,signature])
         if events and events[-1]["event_sha256"]==sha:
             return {**FLAGS,"request_id":review["request_id"],"state":review["decision"],"event_sha256":sha,"reused":True}
