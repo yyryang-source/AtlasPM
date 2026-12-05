@@ -96,4 +96,32 @@ try {
 
 订单从列表消失、且已有券商单号时，对账会尝试单笔状态查询。缓存若提供终态，需核对账户、合约、股数、下单时间及两次观测，以确认属于当前批次。券商无法提供该旧单状态时保持待核实，可继续核对成交。撤单需要在本次查询中观察到仍在工作的订单。 [IBKR 单笔订单状态](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/order-monitoring/order-status)
 
+## Paper 应急操作
+
+行情、Gateway 或账户出现异常时，先停止该账户的新单，再核对与撤单。`stop` 与 `resume` 都要求显式原因（1 至 256 字符），随时间戳持久化在 `local_data/rebalance/workbench.sqlite3`。停止只拦截新批次与新订单，不影响已发出的订单，对账和撤单仍然可用。
+
+```powershell
+.\.venv\Scripts\python.exe -m atlaspm.execution.ibkr_paper_orders stop --account $paperAccountId --reason "行情异常，停止新单"
+.\.venv\Scripts\python.exe -m atlaspm.execution.ibkr_paper_orders resume --account $paperAccountId --confirm-run $paperAccountId --reason "对账完成，恢复受理新批次"
+```
+
+`resume` 要求 `--confirm-run` 精确等于 Paper 账户，且该账户所有批次均已终态、对账为 matched、没有待核实回执。存在未查清的回执或对账差异时恢复会被拒绝，需先用 `reconcile` 核对、必要时用 `cancel` 撤单后再重试。
+
+重试去重由确定性客户订单号（`ATL-` 前缀加运行、合约、方向、股数与限价的摘要）和日志主键约束保证：同一账户同一交易日只登记一个批次，重复提交按已登记拒绝。四类故障场景的行为：断网时 `reconcile --watch` 持续轮询，重新连接后接着核对同一批订单；Gateway 会话过期时每次认领与下单前重新验证 Paper 会话，验证失败的订单保持待核实而不重发；发单回执超时或丢失时订单标记为 unknown 并阻止同账户新批次，由成交记录和单笔状态查询恢复终态；日志随仓库数据持久化，进程重启后按既有记录继续对账。无法确认终态的订单保留记录与观测时间，任何新批次、重发或冲突状态写入都会被阻断。
+
 对账用客户订单号关联券商回执，以成交编号去重，核对成交方向、价格、数量、佣金与当前现金和持仓。撤单请求仍在等待终态时，后续挂单观察只补入成交信息。跨交易日尚未查清的提交或撤单回执会阻止同一账户发送新批次。支持追加 `--output local_data\rebalance\paper_reconciliation.json` 保存核对结果。报价、单号、成交和撤单状态从本地 SQLite 日志读给审核台。Paper 路径已用合成 Gateway 响应验证，实际登录、Brokerage API 返回字段和行情权限仍需要账户实测。 [IBKR 订单](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/order-monitoring/live-orders) · [成交](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/order-monitoring/trades) · [撤单](https://www.interactivebrokers.com/docs/web-api/v1/endpoints/orders/cancel-order) · [待验收任务](../TODO.md#7-收盘调仓与审核)
+
+对账会同步加载已审运行报告，用券商返回的最新账户状态执行成交后风险复核 `post_fill_risk()`：以观察到的现金与持仓重算净值，检查单股集中度、总股票敞口、未决买入的现金覆盖（含费用缓冲）与下跌压力测试四项限额，结果随对账记录一起持久化到 `local_data/rebalance/workbench.sqlite3`，状态为 ok、breach 或 insufficient_data，并在审核台的批次面板中展示。复核采用与草稿一致的最坏情形口径：未成交买单按已审限价假设成交，卖单与观察到的持仓不减风险。突破不会改写已下达订单，也不会阻塞应急恢复——行情波动可能随时使持仓超限，阻塞恢复会把已成交头寸困在持续波动中；突破由下一批次提交前的 `rerisk_targets` 复核拦截，操作员应立即审查当前敞口而不是继续加仓。现金或估值标记缺失时如实记为 insufficient_data，不假装通过。
+
+## Paper 状态监控
+
+`atlaspm.monitoring.paper_status` 把收盘任务、行情覆盖、Gateway 会话、订单与对账聚合成一份运行态报告，只读持久化状态，不提交任何订单：
+
+```powershell
+.\.venv\Scripts\python.exe -m atlaspm.monitoring.paper_status report --probe --account $paperAccountId
+.\.venv\Scripts\python.exe -m atlaspm.monitoring.paper_status assign --batch <运行号> --owner <跟进人> --note "日终挂单跟进"
+```
+
+`report` 输出 JSON：`state` 为 ok、attention 或 failure；`close_task` 报告最新收盘运行号与状态（被拦截记 failure）；`market_coverage` 反映收盘审计结论；`gateway_session` 在 `--probe` 时在线核对 `/iserver/auth/status` 与 `/iserver/accounts`（认证、连接、isPaper 与账户选中任一不通过记 failure），未探测时如实记 unprobed；`stopped_accounts` 列出被应急停止的账户哈希前缀。每条 `failures` 都标注受影响账户（哈希前缀）或运行号；`unverifiable` 将无法核实的余额与订单连同其状态和最近观测时间一并标记。
+
+批次收盘时段结束后仍未终态的订单、mismatch 对账差异与日终仍 pending 的对账进入 `followups`，`followups_unassigned` 统计尚无跟进人的条数；`assign` 把明确的跟进人持久化到订单日志的 `paper_followups` 表，报告中随即显示负责人。报告退出码为 0（ok/attention）或 1（failure），可挂入计划任务周期性执行；`--output` 只允许写入 `local_data` 下的私有路径。团队机器上的持续调度、登录触发与权限检查随第 13 节“可复现安装与运行”一并验收。 [待验收任务](../TODO.md#12-实时监控绩效归因与研究反馈)

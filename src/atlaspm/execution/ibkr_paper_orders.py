@@ -371,6 +371,78 @@ def _reconcile_account(batch: dict, snapshot: dict) -> dict:
             "fills_confirmed": filled_as_reported, "working_or_uncertain": not finished}
 
 
+POST_FILL_OPEN = {"working", "partial", "cancel_requested", "cancel_unknown"}
+
+
+def post_fill_risk(batch: dict, snapshot: dict, report: dict) -> dict:
+    """Re-evaluate cash, concentration and open-order exposure from the latest observed account state.
+
+    Uses the reviewed run's policy limits and the same worst-case convention as the draft
+    risk checks: remaining buys are assumed to fill at the reviewed limit while sells and
+    observed holdings are kept at current quantities. The evaluation is recorded alongside
+    reconciliation; it never rewrites broker state.
+    """
+    result: dict = {"status": "insufficient_data", "evaluated_at": snapshot["captured_at"], "checks": []}
+    policy = report.get("policy") or {}
+    required = ("max_weight", "shock", "max_stress_loss", "fee_buffer_bps")
+    cash = snapshot["total_cash"]
+    if cash is None or any(key not in policy for key in required):
+        return result
+    positions = {symbol: int(quantity) for symbol, quantity in snapshot["positions"].items()}
+    quantities: dict[str, int] = {}
+    open_shares: dict[str, int] = {}
+    for fill in batch["fills"]:
+        quantities[fill["client_id"]] = quantities.get(fill["client_id"], 0) + fill["shares"]
+    pending_notional = Decimal(0)
+    for order in batch["orders"]:
+        if order["state"] not in POST_FILL_OPEN or order["ticket"]["side"] != "BUY":
+            continue
+        remaining = order["ticket"]["quantity"] - quantities.get(order["client_id"], 0)
+        if remaining <= 0:
+            continue
+        open_shares[order["symbol"]] = open_shares.get(order["symbol"], 0) + remaining
+        pending_notional += remaining * Decimal(str(order["ticket"]["price"]))
+    marks: dict[str, Decimal] = {}
+    missing = []
+    for symbol in sorted(set(positions) | set(open_shares)):
+        row = next((item for item in report.get("draft", []) if item["symbol"] == symbol), None)
+        price = (row or {}).get("limit_price") or (row or {}).get("reference_close")
+        if price and (symbol in open_shares or positions.get(symbol, 0)):
+            marks[symbol] = Decimal(str(price))
+        elif symbol in open_shares or positions.get(symbol, 0):
+            missing.append(symbol)
+    if missing:
+        result["missing_marks"] = missing
+        return result
+    fee_rate = Decimal(str(policy["fee_buffer_bps"])) / 10000
+    equity = Decimal(str(cash)) + sum((Decimal(quantity) * marks[symbol]
+                                       for symbol, quantity in positions.items() if symbol in marks), Decimal(0))
+    if equity <= 0:
+        return result
+    worst = {symbol: Decimal(positions.get(symbol, 0) + open_shares.get(symbol, 0)) * mark
+             for symbol, mark in marks.items()}
+    gross = sum(worst.values(), Decimal(0)) / equity
+    concentration = max(worst.values(), default=Decimal(0)) / equity
+    buy_cost = pending_notional * (1 + fee_rate)
+    stress = gross * Decimal(str(policy["shock"]))
+
+    def check(name: str, passed: bool, detail: dict) -> None:
+        result["checks"].append({"name": name, "passed": passed, "detail": detail})
+
+    check("成交后单股集中度", concentration <= Decimal(str(policy["max_weight"])),
+          {"最坏情形": float(concentration), "上限": policy["max_weight"]})
+    check("成交后总股票敞口", gross <= Decimal(1), {"最坏情形": float(gross), "上限": 1.0})
+    check("成交后挂单敞口与现金", buy_cost <= Decimal(str(cash)),
+          {"未决买入及费用缓冲": float(buy_cost), "现金": float(cash)})
+    check("成交后下跌压力测试", stress <= Decimal(str(policy["max_stress_loss"])),
+          {"净值损失": float(stress), "损失上限": policy["max_stress_loss"]})
+    result["status"] = "ok" if all(item["passed"] for item in result["checks"]) else "breach"
+    result["equity"] = float(equity)
+    result["cash_observed"] = float(cash)
+    result["open_buy_notional"] = float(pending_notional)
+    return result
+
+
 def review_profile_recovery(transport, journal, account, orders):
     """Read-only recovery and fill feedback, including ambiguous send intents.
 
@@ -528,7 +600,7 @@ def review_profile_recovery(transport, journal, account, orders):
             "auto_resend_enabled":False,"auto_cancel_enabled":False,"trade_authorized":False}
 
 
-def reconcile(transport, journal: PaperJournal, batch_id: str, account: str) -> dict:
+def reconcile(transport, journal: PaperJournal, batch_id: str, account: str, report: dict | None = None) -> dict:
     batch = journal.get(batch_id)
     if batch is None or batch["account_hash"] != hashlib.sha256(account.encode()).hexdigest():
         raise ValueError("Paper batch not found for this account")
@@ -545,6 +617,8 @@ def reconcile(transport, journal: PaperJournal, batch_id: str, account: str) -> 
         raise ValueError("Broker orders changed during reconciliation; poll again")
     reconciled_batch = journal.apply(batch_id, observations, fills, expected_batch=batch)
     result = _reconcile_account(reconciled_batch, snapshot)
+    if report is not None:
+        result["post_fill_risk"] = post_fill_risk(reconciled_batch, snapshot, report)
     result["observed_working_client_ids"] = [item["client_id"] for item in latest
                                              if item["state"] in {"working", "partial"}]
     return journal.save_reconciliation(batch_id, result, expected_batch=reconciled_batch)
@@ -631,9 +705,10 @@ def main() -> int:
             batch = journal.get(args.run)
             if batch is None or batch["account_hash"] != hashlib.sha256(args.account.encode()).hexdigest():
                 raise ValueError("Paper batch not found for this account")
+            report = store.get(args.run)
             while True:
                 try:
-                    result = reconcile(transport, journal, args.run, args.account)
+                    result = reconcile(transport, journal, args.run, args.account, report=report)
                 except (OSError, ValueError) as exc:
                     if not args.watch:
                         raise
@@ -649,7 +724,8 @@ def main() -> int:
                 handle.write(_json(result) + "\n")
         if args.action == "reconcile":
             print(_json({"status": result["status"], "run": args.run,
-                         "position_mismatches": len(result["position_differences"])}))
+                         "position_mismatches": len(result["position_differences"]),
+                         "post_fill_risk": result.get("post_fill_risk", {}).get("status")}))
         else:
             print(_json(result))
         return 0 if result["status"] in {"journaled", "cancel_requested", "matched"} else 2

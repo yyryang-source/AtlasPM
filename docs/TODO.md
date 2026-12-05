@@ -4,7 +4,7 @@
 
 - [x] 盘点 58 个主 CLI 子命令、独立调仓入口和辅助脚本，记录在 [FUNCTIONS.md](FUNCTIONS.md)。新增可用功能时同步更新功能清单。
 - [x] 完成调仓功能集成并提交 [PR #75](https://github.com/yyryang-source/AtlasPM/pull/75)。集成提交 `0c8f9bb` 基于 `main` 的 `69bb8ee`，本地测试 794 项通过、7 项缺少可选依赖跳过，GitHub 的 38 项检查全部通过。
-- [ ] 审核并合并 PR #75。重点核查数据审计到调仓草案的拦截、IBKR 账户状态变化和 CLI 兼容性。验收保留审查结果，并在合并后用最新 `main` 复跑工作台演练。
+- [x] [PR #75](https://github.com/yyryang-source/AtlasPM/pull/75) 已合入 `main`（`19d18a9`）。合并前复跑 49 项调仓相关回归测试，全部通过。合并后从同步的 `main` 验证工作台总览、等权与 Quant 调仓草案、持仓表和报告下载。
 
 ## 对照量化交易全流程的盘点
 
@@ -185,8 +185,12 @@
 
 ## 11. 执行、成本与全流程风控
 
-- [ ] **P0 交易前后风险衔接** — 把数据、选股、目标、预检、审批和成交后的检查绑定到同一运行。验收账户或报价变化会让已审草案失效，未知回执触发对账，成交后从最新仓位和资金重新评估现金、集中度与挂单敞口。
-- [ ] **P0 Paper 应急操作** — 演练停止新单、核对未决订单、按已知单号撤单及人工恢复。从断网、券商会话过期、发单回执丢失和进程重启场景验证重试去重。订单未确认终态时保留记录并阻断冲突操作。
+- [x] **P0 交易前后风险衔接** — 把数据、选股、目标、预检、审批和成交后的检查绑定到同一运行。验收账户或报价变化会让已审草案失效，未知回执触发对账，成交后从最新仓位和资金重新评估现金、集中度与挂单敞口。
+  - 2026-12-04 成交后复核落地：`ibkr_paper_orders.post_fill_risk()` 在 `reconcile()` 中加载同一运行的已审报告，用券商最新账户现金与持仓重算净值，检查单股集中度、总股票敞口、未决买入现金覆盖（含费用缓冲）与下跌压力测试，采用与草稿一致的最坏情形口径（未成交买单按已审限价假设成交，卖单不减风险）。结果随对账记录持久化到 `local_data/rebalance/workbench.sqlite3`，CLI `reconcile` 输出含 `post_fill_risk` 状态，审核台批次面板展示四项检查；breach 不阻塞应急恢复（行情波动随时可使持仓超限，阻塞会把已成交头寸困住），由下一批次提交前的 `rerisk_targets` 拦截；现金或估值标记缺失如实记 insufficient_data。文档见 [MARKET_CLOSE_REBALANCE.md](quant/MARKET_CLOSE_REBALANCE.md#paper-应急操作)。
+  - 测试证据：新增 4 项单元测试（`test_matched_account_within_limits_is_ok` 限额内通过、`test_observed_concentration_breach_is_reported` 集中度突破、`test_open_buy_exposure_requires_observed_cash` 挂单买入现金覆盖与卖单不减风险、`test_missing_cash_or_marks_keeps_evaluation_honest` 数据不足）；端到端 `test_close_audit_to_paper_reconciliation_through_persisted_approvals` 现断言 matched 后成交后复核为 ok 且已持久化。账户或报价变化使已审草案失效：`tests/test_ibkr_next_day.py` 的 `test_next_session_refresh_recalculates_qty_price_whatif_and_needs_review`、`test_reviewed_limit_retained_for_small_market_move_and_replaced_for_larger_move`、`test_stale_account_prevents_broker_requests`，及 `test_changed_fresh_over_limit_rejected_without_new_review_or_writes`、`test_untraded_contract_change_requires_a_new_review`。未知回执触发对账：`test_timeout_recovers_from_trades_even_when_order_aged_out`，且日志在终态确认前拒绝同账户新批次。本机全套 1305 项测试通过（Python 3.14）。
+- [x] **P0 Paper 应急操作** — 演练停止新单、核对未决订单、按已知单号撤单及人工恢复。从断网、券商会话过期、发单回执丢失和进程重启场景验证重试去重。订单未确认终态时保留记录并阻断冲突操作。
+  - 2026-12-04 应急操作已文档化：[Paper 应急操作](quant/MARKET_CLOSE_REBALANCE.md#paper-应急操作) 写明 `stop`/`resume` 需 DU 账户与显式原因、`resume` 另需 `--confirm-run` 等于账户且全部批次终态并对账 matched；停止只拦新单，对账撤单保持可用。本机 CLI 演练四步通过：stop 生效并写入时间戳原因、非 DU 账户拒绝、错误 `--confirm-run` 拒绝、匹配账户 resume 成功；控制事件持久化于 `local_data/rebalance/workbench.sqlite3`。
+  - 2026-12-04 `tests/test_ibkr_paper_orders.py` 26 项本机全绿（Python 3.14，合成 Gateway）。停止新单与进程重启后阻断：`test_restart_stop_and_unmatched_prior_batch_block_new_submission`；停止后对账撤单可用：`test_disabled_submission_keeps_reconciliation_and_cancel_available`；核对未决订单：`test_close_audit_to_paper_reconciliation_through_persisted_approvals`、`test_partial_fill_cancel_and_reconciliation_are_persisted`；按已知单号撤单：`test_cancel_requires_a_working_order_seen_in_the_current_snapshot`；人工恢复：`test_readonly_recovery_distinguishes_missing_details_and_terminal_conflicts`、`test_recovery_rejects_order_id_change_and_regressing_fill_total`、`test_missing_live_order_can_recover_cached_cancellation_and_partial_execution`；断网：`test_reconcile_watch_can_start_while_gateway_is_unavailable`；会话过期：`test_paper_session_rechecked_before_claim`、`test_reused_or_unavailable_single_order_status_leaves_journal_pending`；回执丢失与重试去重：`test_timeout_recovers_from_trades_even_when_order_aged_out`、`test_id_reused_with_another_broker_reference_is_not_this_order`；未确认终态保留记录并阻断冲突写入：`test_stale_reconciliation_cannot_overwrite_new_execution_state`、`test_late_write_cannot_replace_a_newer_reconciliation`。CI 证据见本节 P0 CI 回归条目（Actions #1924 全绿）。Paper 账户实测属第 7 节团队验收，仍待人工完成。
 - [ ] **P1 执行成本与 TCA** — 记录决策价、审核价、到达价、可得买卖价、成交时价、未成交数量、费用和时间戳。拆解费用、价差、市场冲击、延迟和未成交机会成本，核对与成交账本一致，并用 Paper 样本区分模拟假设与观测值。
 - [ ] **P1 流动性与容量风控** — 补 ADV、盘口深度、成交参与率、滑点压力、退出时间和限制交易时段。对照在大额、部分成交、跳空和行情延迟下的可交易量，保留加入订单前和部分成交后的风险变化。
 - [ ] **P1 市场与信用风控** — 在已有波动、VaR/ES、保证金和压力诊断上，统一 Beta、因子、行业和关键期限利率归因。加入发行人及对手方限额、利差扩大、融资成本、抵押折扣和历史多资产联合冲击。验证测量所需数据缺失时的拦截行为。
@@ -196,7 +200,10 @@
 
 ## 12. 实时监控、绩效归因与研究反馈
 
-- [ ] **P0 Paper 状态监控** — 持续观察收盘任务、行情覆盖、Gateway 会话、订单及对账。故障时报告受影响账户或运行号，无法核实的余额和订单标记时间与状态。将日终未平订单和对账差异交给明确的跟进人。
+- [x] **P0 Paper 状态监控** — 持续观察收盘任务、行情覆盖、Gateway 会话、订单及对账。故障时报告受影响账户或运行号，无法核实的余额和订单标记时间与状态。将日终未平订单和对账差异交给明确的跟进人。
+  - 2026-12-04 实现：新增 `src/atlaspm/monitoring/paper_status.py`，CLI `report` 聚合收盘任务、行情覆盖、Gateway 会话（`--probe` 只读探测 `/iserver/auth/status` 与 `/iserver/accounts`，不下单）、订单与对账状态；每条故障标注受影响账户哈希前缀或运行号；无法核实的余额与订单连同状态和最近观测时间进入 `unverifiable`；批次收盘时段后仍未终态的订单、mismatch 差异与日终 pending 对账进入 `followups`，`assign --batch --owner [--note]` 把明确跟进人持久化到订单日志新增的 `paper_followups` 表；报告退出码 0/1 可挂入计划任务周期执行，`--output` 仅限 `local_data` 私有目录。journal 新增 `status_snapshot()`/`followup()`。文档见 [MARKET_CLOSE_REBALANCE.md](quant/MARKET_CLOSE_REBALANCE.md#paper-状态监控)。
+  - 测试证据：`tests/test_paper_status.py` 新增 15 项测试（ok/故障聚合、Gateway 探测失败与 Paper 会话校验、unknown 订单标记时间与状态、mismatch 余额无法核实并生成跟进、日终挂单要求跟进人、收盘任务被拦截与被停止账户上报、分派持久化与校验、CLI 三个动作），本机 venv（Python 3.14，calendar extra 可用）与 `test_ibkr_paper_orders` 合计 45/45 通过；全套回归见 PR CI。
+  - 边界：团队机器上的持续调度、Windows 登录触发与权限检查随第 13 节“可复现安装与运行”验收；真实账户 Gateway 探测实测待第 7 节团队验收。
 - [ ] **P1 组合与风险监控** — 在现有离线看板基础上接入带时效的净值、回撤、现金、杠杆、行业及因子敞口、Greeks、久期、VaR/ES 和压力状态。验证报价延迟、连接重启、告警去重和恢复，保留阈值、触发时刻和处理结果。
 - [ ] **P1 绩效归因与运营报告** — 补资产、行业、因子和策略贡献，单列现金、融资、费用、滑点和对冲成本。用实际或合成账本验收归因总和与净值变动一致，支持按账户、策略和基准生成日、周、月报告及审计明细。
 - [ ] **P1 研究闭环** — 每次复盘记录差异、原因、是否回到研究以及针对性实验。将现有离线漂移与模型对照接到固定周期评估，保存数据版本、参数和运行结果。重新训练的候选按第 10 节独立验收，记录人工晋级和回滚版本。
@@ -205,6 +212,11 @@
 ## 13. 部署验收与发布维护
 
 - [ ] **P0 可复现安装与运行** — 在团队机器用干净环境安装对应 Python 可选依赖，从仓库文档启动工作台、收盘任务和 Paper 演练。检查 Windows 登录触发、权限、路径、进程重启、数据续跑与维护责任。
-- [ ] **P0 CI 回归** — 增加安装工作台、交易日历和组合依赖的专门检查，让依赖这些组件的调仓用例在 CI 中实际执行。持续覆盖日历边界、收盘拦截、草案过期、模拟 Paper 恢复、页面渲染和调仓演练。
+  - 2026-12-04 本机预验证（非团队机器验收）：在临时目录用 Python 3.14.7 创建全新 venv，按 README 命令 `pip install -e ".[ml,native,calendar,workbench,market]"` 安装成功，`atlaspm`、`streamlit`、`pandas_market_calendars`、`yfinance`、`lightgbm`、`scipy` 全部可导入；`atlaspm.cli --help` 与 `analyze --file examples\portfolio.json` 正常退出；干净环境执行 README 的 `unittest discover -s tests`，1320 项全部通过（108 跳过，与仓库 .venv 结果一致）；按 README 以 `streamlit run .\src\atlaspm\research_dashboard.py --server.headless true` 启动工作台，3 秒内返回 HTTP 200；`python -m atlaspm.monitoring.paper_status report` 对 `local_data` 既有演练数据正确输出聚合报告。偏差记录：本机仅有 Python 3.14（README 示例为 `py -3.13`），CI 已覆盖 3.12/3.13/3.14。团队机器上的 Windows 登录触发、权限、路径、进程重启、数据续跑与维护责任检查仍待人工完成，故本项不勾选。
+- [x] **P0 CI 回归** — 增加安装工作台、交易日历和组合依赖的专门检查，让依赖这些组件的调仓用例在 CI 中实际执行。持续覆盖日历边界、收盘拦截、草案过期、模拟 Paper 恢复、页面渲染和调仓演练。
+  - `test/paper-rebalance-acceptance` 已增加 Windows 专项任务和 Streamlit 演练测试。2026-11-24 本机按专项任务命令运行，50 项全部通过。GitHub Actions 首次运行及 Paper 账户实测分别待验收。
+  - 2026-12-04 将 Windows 专项任务 `windows-paper-rebalance` 与 Streamlit 演练测试 `tests/test_rebalance_dashboard.py` 移植到基于最新 `main`（`c289a46`）的 `test/windows-paper-rebalance-ci`。本机 Windows 按专项任务命令运行（Python 3.14，workbench 依赖齐全），75 项全部通过。
+  - 2026-12-04 GitHub Actions 验收通过：[Python checks #1924](https://github.com/yyryang-source/AtlasPM/actions/runs/47245891674) 全部 15 项任务绿色。`windows-paper-rebalance` 在 Windows 上实际执行收盘拦截、草案过期、Paper 生命周期恢复与 Streamlit 页面渲染和调仓演练；`paper-order-safety`（ubuntu/windows）安装 calendar+workbench 依赖跑 Paper 订单生命周期；`full-optional-dependencies` 安装全部可选依赖完整执行 1300+ 项测试（含日历边界）。Paper 账户实测属第 7 节团队验收，仍待人工完成。
+  - 2026-12-04 `ai-research.yml` 全依赖发布门禁（Windows Python 3.14）补装 `workbench` 依赖组：此前该门禁缺 streamlit，新增的 Streamlit 演练测试在其中被跳过并按“任何跳过即失败”规则拦截；补装后演练测试在门禁中实际执行。
 - [ ] **P1 发布与恢复** — 固化依赖版本、配置和数据库迁移步骤。验证备份、增量数据恢复、回滚前后审计记录一致，并补发版清单、异常排查步骤和维护交接。用合成数据验证权限及脱敏，真实账户输出保留在受限位置。
 - [ ] **P2 真实资金接入决策** — 只有团队明确批准后再立项。前置验收包括真实数据使用权限、券商与合规审查、已观测的 Paper 运行记录、独立安全与风控评估，以及明确的账户、限额、权限与应急负责人。

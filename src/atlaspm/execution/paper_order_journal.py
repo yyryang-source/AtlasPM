@@ -53,6 +53,10 @@ class PaperJournal:
                     id INTEGER PRIMARY KEY, client_id TEXT NOT NULL REFERENCES paper_orders(client_id),
                     created_at TEXT NOT NULL, state TEXT NOT NULL, detail TEXT
                 );
+                CREATE TABLE IF NOT EXISTS paper_followups (
+                    id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES paper_batches(id),
+                    created_at TEXT NOT NULL, owner TEXT NOT NULL, note TEXT
+                );
             """)
             yield db
 
@@ -95,6 +99,49 @@ class PaperJournal:
     def require_running(self, account_hash):
         with self.connect() as db:
             self._require_running(db, account_hash)
+
+    def followup(self, batch_id: str, owner: str, note: str | None = None) -> dict:
+        """Assign an explicit follow-up owner for end-of-day open orders or reconciliation differences."""
+        if not isinstance(owner, str) or not 1 <= len(owner.strip()) <= 64:
+            raise ValueError("Follow-up assignment requires an explicit owner of 1 to 64 characters")
+        if note is not None and (not isinstance(note, str) or not note.strip() or len(note) > 256):
+            raise ValueError("Follow-up note must be 1 to 256 characters when provided")
+        record = {"batch_id": batch_id, "owner": owner.strip(),
+                  "note": note.strip() if note else None, "created_at": _timestamp()}
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT id FROM paper_batches WHERE id=?", (batch_id,)).fetchone() is None:
+                raise ValueError("Paper batch not found")
+            db.execute("INSERT INTO paper_followups(batch_id, created_at, owner, note) VALUES (?,?,?,?)",
+                       (batch_id, record["created_at"], record["owner"], record["note"]))
+        return record
+
+    def status_snapshot(self) -> dict:
+        """Read every persisted batch, order state, control flag and follow-up for status monitoring."""
+        with self.connect() as db:
+            batches = []
+            for row in db.execute("SELECT * FROM paper_batches ORDER BY created_at DESC LIMIT 50"):
+                orders = []
+                for order in db.execute(
+                        "SELECT client_id, symbol, state, order_id, broker_filled FROM paper_orders WHERE batch_id=?",
+                        (row["id"],)):
+                    last = db.execute("SELECT MAX(created_at) AS last_event_at FROM paper_events WHERE client_id=?",
+                                      (order["client_id"],)).fetchone()
+                    orders.append(dict(order) | {"last_event_at": last["last_event_at"]})
+                followups = [dict(item) for item in db.execute(
+                    """SELECT created_at, owner, note FROM paper_followups
+                       WHERE batch_id=? ORDER BY id""", (row["id"],))]
+                batches.append({"id": row["id"], "account_hash": row["account_hash"], "session": row["session"],
+                                "created_at": row["created_at"], "followups": followups, "orders": orders,
+                                "reconciliation": json.loads(row["reconciliation"]) if row["reconciliation"] else None})
+            controls = {}
+            for control in db.execute("SELECT account_hash, stopped FROM paper_controls"):
+                event = db.execute(
+                    """SELECT created_at, stopped, reason FROM paper_control_events
+                       WHERE account_hash=? ORDER BY id DESC LIMIT 1""", (control["account_hash"],)).fetchone()
+                controls[control["account_hash"]] = {"stopped": bool(control["stopped"]),
+                                                     "last_event": dict(event) if event else None}
+            return {"batches": batches, "controls": controls}
 
     def claim(self, reviewed: dict, fresh: dict) -> None:
         with self.connect() as db:
