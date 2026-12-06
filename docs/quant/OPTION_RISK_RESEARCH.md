@@ -59,6 +59,29 @@ python -m atlaspm.strategies.options.option_risk \
 
 底层 `american_price`、`american` 和 `american_implied_volatility` 可用于显式无现金股息场景实验；它们不会验证市场数据来源。生产研究的带日期证据校验位于 `review_chain`。
 
+## 统一入口与中央研究证据
+
+同一有界文件读取器 `review_files` 也供 `system research` 的既有 `local_specialists` 路由使用。把以下请求保存为 `local_data/options/system_request.json`，执行 `python -m atlaspm.cli system research --config local_data/atlaspm.toml --file local_data/options/system_request.json`。外层 `as_of` 必须与内部风险请求完全一致；`rights_reviewed` 表示操作者已确认本地留存和研究使用权限，不能替代授权证明。
+
+```json
+{
+  "route": "local_specialists",
+  "as_of": "2024-01-02T21:00:00Z",
+  "tasks": [{
+    "route": "option_chain",
+    "params": {
+      "contracts": "local_data/options/contracts.csv",
+      "quotes": "local_data/options/quotes.csv",
+      "settlements": "local_data/options/settlements.csv",
+      "request": "local_data/options/risk_request.json",
+      "rights_reviewed": true
+    }
+  }]
+}
+```
+
+已有事件研究绑定支持 `position_risk`、`options_flow` → `option_chain`。显式证券关联中，股票/ETF 的 `provider_id` 必须等于链的标的；期权的 `provider_id` 必须等于具体 `contract_id`。成功建模的合约通过原 `specialist_decision_receipt` / `joint_specialist_review` 生成 `options` 类描述性研究契约并进入同一中央决策函数。不可用合约不增加覆盖率；缺少或冲突的证券关联会被阻止。数值 Greeks/IV 不是收益预测，中央结果仍为 `NO_TRADE`、`numeric_count=0`，不增加机会池、订单、训练或实盘权限；没有独立 AI 调用。
+
 ## 不可用状态
 
 | 状态 | 原因 |

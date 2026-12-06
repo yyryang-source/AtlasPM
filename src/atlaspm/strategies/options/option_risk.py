@@ -310,27 +310,19 @@ def review_chain(history,contract_ids,*,as_of,spot,spot_available_at,rate,divide
             "warning":"European BSM or dividend-free American CRR scenarios. No discrete cash dividend model, smile fit, observed rate verification, executable prices or exercise instructions. Dividend evidence is operator reviewed, not independently certified."}
 
 
-def main(argv=None):
-    """Private local files -> existing chain reader -> numerical research report."""
-    import argparse
+def review_files(*, contracts, quotes, settlements, request, as_of=None):
+    """Bounded local inputs shared by module CLI and unified research router."""
     import hashlib
-    import json
     from pathlib import Path
     from atlaspm.data.api_gateway import _strict_json
     from atlaspm.data.market_db import private_path
     from atlaspm.data.option_history import OptionHistory
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("contracts", "quotes", "settlements", "request", "output"):
-        parser.add_argument("--"+name, type=Path, required=True)
-    args = parser.parse_args(argv)
-    output = private_path(args.output)
-    if output.exists():
-        raise FileExistsError("OPTION_RESEARCH_OUTPUT_EXISTS")
+    inputs = {"contracts": contracts, "quotes": quotes, "settlements": settlements, "request": request}
     sources = {}
     limits = {}
     for name, limit in (("contracts", 2*1024**2), ("quotes", 16*1024**2),
                         ("settlements", 2*1024**2), ("request", 1024**2)):
-        path = private_path(getattr(args, name), exists=True)
+        path = private_path(inputs[name], exists=True)
         with path.open("rb") as handle:
             raw = handle.read(limit+1)
         if not raw or len(raw) > limit:
@@ -341,6 +333,8 @@ def main(argv=None):
             request = _strict_json(raw)
     if not isinstance(request, dict) or "contract_ids" not in request:
         raise ValueError("OPTION_RESEARCH_REQUEST_SCHEMA")
+    if as_of is not None and option_timestamp(request["as_of"]) != option_timestamp(as_of):
+        raise ValueError("OPTION_RESEARCH_CUTOFF_MISMATCH")
     history = OptionHistory(*(Path(sources[n]["path"]) for n in ("contracts", "quotes", "settlements")))
     for name, source in sources.items():
         with Path(source["path"]).open("rb") as handle:
@@ -349,6 +343,23 @@ def main(argv=None):
             raise ValueError("OPTION_RESEARCH_SOURCE_CHANGED")
     report = review_chain(history, **request)
     report.update(source_files=sources, data_origin="local_operator_supplied_unverified")
+    return report
+
+
+def main(argv=None):
+    """Private local files -> existing chain reader -> numerical research report."""
+    import argparse
+    import json
+    from pathlib import Path
+    from atlaspm.data.market_db import private_path
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("contracts", "quotes", "settlements", "request", "output"):
+        parser.add_argument("--"+name, type=Path, required=True)
+    args = parser.parse_args(argv)
+    output = private_path(args.output)
+    if output.exists():
+        raise FileExistsError("OPTION_RESEARCH_OUTPUT_EXISTS")
+    report = review_files(**{n: getattr(args,n) for n in ("contracts","quotes","settlements","request")})
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, allow_nan=False)

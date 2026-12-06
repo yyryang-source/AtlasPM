@@ -7,6 +7,7 @@ from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from atlaspm.strategies.options import option_risk as risk
 from atlaspm.data.option_history import OptionHistory
@@ -207,3 +208,71 @@ class AmericanRiskTests(unittest.TestCase):
             self.assertEqual(len(output["source_files"]["quotes"]["sha256"]),64)
             with self.assertRaises(FileExistsError):
                 risk.main(argv)
+
+    def routed_task(self, folder):
+        self.american_history(folder)
+        request={"contract_ids":["A"],"as_of":"2024-01-02T21:00Z","spot":100,
+            "spot_available_at":"2024-01-02T21:00Z","rate":.05,"dividend":0,
+            "american_dividend_evidence":self.evidence(),"american_steps":64}
+        (folder/"risk.json").write_text(json.dumps(request))
+        return {"route":"option_chain","params":{"contracts":str(folder/"terms.csv"),
+            "quotes":str(folder/"quotes.csv"),"settlements":str(folder/"settlement.csv"),
+            "request":str(folder/"risk.json"),"rights_reviewed":True}}
+
+    def test_unified_cli_and_central_descriptive_contract_use_actual_chain(self):
+        from atlaspm.cli import main as cli_main
+        from atlaspm.framework import configuration
+        from atlaspm.research import intelligence as intel
+        with TemporaryDirectory() as root, chdir(root):
+            folder=Path("local_data")
+            folder.mkdir()
+            task=self.routed_task(folder)
+            stamp="2024-01-02T21:00Z"
+            (folder/"system.json").write_text(json.dumps({"route":"local_specialists","as_of":stamp,"tasks":[task]}))
+            (folder/"atlaspm.toml").write_text(configuration.EXAMPLE)
+            stream=io.StringIO()
+            with patch("atlaspm.framework.system_runtime._paused",return_value=False),redirect_stdout(stream):
+                code=cli_main(["system","research","--config",str(folder/"atlaspm.toml"),"--file",str(folder/"system.json")])
+            self.assertEqual(code,0)
+            results=json.loads(stream.getvalue())
+            item=results["tasks"][0]
+            self.assertEqual(item["status"],"LOCAL_REVIEW_COMPLETED")
+            self.assertEqual(item["report"]["contracts"][0]["status"],"AMERICAN_CRR_MODEL_DIAGNOSTIC")
+            self.assertEqual(results["network_calls"],0)
+            identity={"provider_id":"ABC","asset_type":"stock"}
+            receipt=intel.specialist_decision_receipt(task,item,security_id="conid:1",identity=identity,as_of=stamp)
+            self.assertEqual((receipt["category"],receipt["action"]),("options","NO_TRADE"))
+            self.assertFalse(receipt["numeric_eligible"])
+            bindings=[{"kind":"position_risk","subject":"conid:1","identity":identity,"task":task}]
+            joint=intel.joint_specialist_review(bindings,results,as_of=stamp)
+            dossier=joint["dossiers"][0]
+            self.assertEqual(dossier["coverage"]["options"],"descriptive_reviewed")
+            self.assertEqual(dossier["numeric_count"],0)
+            self.assertFalse(dossier["trade_authorized"])
+            wrong=intel.specialist_decision_receipt(task,item,security_id="conid:2",
+                identity={"provider_id":"WRONG","asset_type":"option"},as_of=stamp)
+            self.assertEqual(wrong["status"],"BLOCKED_NO_MATCHING_SPECIALIST_OUTPUT")
+            exact=intel.specialist_decision_receipt(task,item,security_id="conid:2",
+                identity={"provider_id":"A","asset_type":"option"},as_of=stamp)
+            self.assertEqual(exact["action"],"NO_TRADE")
+
+    def test_routed_missing_evidence_cutoff_and_rights_do_not_create_coverage(self):
+        from atlaspm.research import intelligence as intel
+        with TemporaryDirectory() as root, chdir(root):
+            folder=Path("local_data")
+            folder.mkdir()
+            task=self.routed_task(folder)
+            stamp="2024-01-02T21:00Z"
+            denied=copy.deepcopy(task)
+            denied["params"]["rights_reviewed"]=False
+            for item,cutoff in ((denied,stamp),(task,"2024-01-02T21:01Z")):
+                result=intel.local_specialist_tasks([item],as_of=cutoff)
+                self.assertEqual(result["tasks"][0]["status"],"BLOCKED_INPUT_RIGHTS_OR_DEPENDENCY")
+            request=json.loads((folder/"risk.json").read_text())
+            request.pop("american_dividend_evidence")
+            (folder/"risk.json").write_text(json.dumps(request))
+            item=intel.local_specialist_tasks([task],as_of=stamp)["tasks"][0]
+            self.assertEqual(item["report"]["contracts"][0]["status"],"AMERICAN_DIVIDEND_EVIDENCE_REQUIRED")
+            receipt=intel.specialist_decision_receipt(task,item,security_id="conid:1",
+                identity={"provider_id":"ABC","asset_type":"stock"},as_of=stamp)
+            self.assertEqual(receipt["status"],"BLOCKED_NO_MATCHING_SPECIALIST_OUTPUT")
