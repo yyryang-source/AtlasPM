@@ -464,4 +464,6 @@ def main():
 
 
 if __name__=="__main__":
-    raise SystemExit(main())
+    # Keep verified context identity canonical under `python -m` as well.
+    from atlaspm.research.reviewed_training import main as canonical_main
+    raise SystemExit(canonical_main())

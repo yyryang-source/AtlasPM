@@ -22,7 +22,7 @@ signals, simulated orders, trades and holdings. Source identifiers are preserved
 The bounded scope is 2–260 consecutive NYSE sessions within 366 calendar days,
 2–20 securities, at most 128 features, and a 32 MiB JSON dataset. Actual
 unadjusted opens and closes are required. Missing sessions or identities,
-future features, adjusted execution prices, unknown fields and nonfinite values
+future sessions/decision cutoffs, future features, adjusted execution prices, unknown fields and nonfinite values
 are rejected. Margin, derivatives, optimizers, trained-model artifact overrides,
 and intervals containing corporate actions or delistings remain outside this
 adapter. It does not invent adjustments or omit affected holdings.
@@ -99,7 +99,7 @@ fraction subject to liquidity/cash caps, and 50 bps impact at full participation
 Risk limits are 25% drawdown, gross leverage 1, 20% equity shock and 25% stress
 loss. Each cash buy is bounded against current equity and gross exposure after
 all earlier child fills, including its actual fee, slippage and impact. Quantity
-is reduced before recording a fill if the gross or stress limit would be crossed;
+is reduced before recording a fill if the gross, stress or known-cost drawdown limit would be crossed;
 protective sales remain available. Position exits use a 10% stop, 30% take profit and 20-session maximum hold.
 A closed position cannot reenter within the same replay. Risk halts and partially
 filled exits follow the existing replay logic. Final open positions are marked;

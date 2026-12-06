@@ -8,6 +8,8 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -109,6 +111,24 @@ class ReviewedBacktestTests(unittest.TestCase):
         self.assertTrue(all(not e["breaches"] and e["gross_to_equity"]<=.9+1e-9
                             and e["stress_loss_fraction"]<=.18+1e-9 for e in sim["risk_audit"]))
         self.assertEqual(sim["curve"][-1]["holdings"],{})
+
+    def test_reviewed_buy_costs_cannot_breach_drawdown_before_close_check(self):
+        for session in self.panel["sessions"]:
+            for asset in session["assets"]:
+                asset.update(open=10., close=10.)
+        self.config.update(initial_cash=10000.,fee_bps=100.,slippage_bps=100.,
+            risk_policy={"max_drawdown":.001,"max_gross_leverage":.9,"equity_shock":.2,"max_stress_loss_fraction":.18})
+        self.save()
+        key=self.request()
+        self.review(key)
+        result=rb.run_reviewed(registry_path=self.db,request_id=key)["simulation"]
+        buys=[t for t in result["trades"] if t["side"]=="BUY"]
+        self.assertGreater(len(buys),0)
+        self.assertLessEqual(sum(t["cost"] for t in buys),10.+1e-9)
+        self.assertGreaterEqual(result["curve"][1]["equity"],9990.-1e-9)
+        self.assertNotIn("REPLAY_DRAWDOWN_LIMIT",result["risk_audit"][1]["breaches"])
+        self.assertTrue(any(t["side"]=="SELL" for t in result["trades"]))
+        self.assertEqual(result["curve"][-1]["holdings"],{})
 
     def test_training_and_backtest_scope_and_signing_keys_do_not_cross_authorize(self):
         key = self.request()
@@ -225,6 +245,40 @@ class ReviewedBacktestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "FIXTURE_CANNOT_BE_REAL"):
             self.request()
 
+    def test_future_history_and_unverified_context_cannot_open_replay(self):
+        from atlaspm.engine.replay import replay
+        kernel=rb._kernel_payload(self.panel,rb.configuration(self.config))
+        class FakeContext:
+            def verify_payload(self,payload):
+                raise AssertionError("unverified context must not be invoked")
+            def validate_candidates(self,*args,**kwargs):
+                raise AssertionError("unverified context must not be invoked")
+        with self.assertRaisesRegex(ValueError,"CONTEXT_REQUIRED"):
+            replay(kernel,_reviewed_context=FakeContext())
+        class SubclassedContext(rb.ReviewedReplayContext):
+            def verify_payload(self,payload):
+                raise AssertionError("subclassed context must not be invoked")
+        with self.assertRaisesRegex(ValueError,"CONTEXT_REQUIRED"):
+            replay(kernel,_reviewed_context=SubclassedContext(self.db,"a"*64))
+        for index,session in enumerate(self.panel["sessions"]):
+            day=f"2030-01-{index+2:02d}"
+            session.update(date=day,open_at=day+"T09:30:00-05:00",close_at=day+"T16:00:00-05:00")
+            for asset in session["assets"]:
+                asset.update(observed_at=session["close_at"],available_at=session["close_at"])
+        self.save()
+        with patch.object(rb,"datetime") as clock:
+            clock.now.return_value=datetime(2026,12,5,tzinfo=UTC)
+            with self.assertRaisesRegex(ValueError,"HISTORY_NOT_YET_OBSERVED"):
+                self.request()
+        # Even the current historical date is unavailable before that day's
+        # actual closing observation and decision cutoff.
+        self.panel["sessions"]=self.panel["sessions"][:2]
+        self.save()
+        with patch.object(rb,"datetime") as clock:
+            clock.now.return_value=datetime(2030,1,3,15,tzinfo=UTC)
+            with self.assertRaisesRegex(ValueError,"HISTORY_NOT_YET_OBSERVED"):
+                self.request()
+
     def test_prefix_invariance_with_independently_reviewed_shorter_scope(self):
         key = self.request()
         self.review(key)
@@ -298,6 +352,10 @@ class ReviewedBacktestTests(unittest.TestCase):
             code = cli_main(["system", "backtest", "--config", str(config_path), "--registry", str(self.db), "--request-id", key])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(stream.getvalue())["research_run_id"], out["research_run_id"])
+        process = subprocess.run([sys.executable,"-m","atlaspm.research.reviewed_backtest",
+            "--registry",str(self.db),"run",key],capture_output=True,text=True,timeout=30,check=False)
+        self.assertEqual(process.returncode,0,process.stderr)
+        self.assertEqual(json.loads(process.stdout)["research_run_id"],out["research_run_id"])
         for option in ("synthetic", "exploratory", "file"):
             with self.subTest(option=option):
                 overridden = Namespace(**vars(args))

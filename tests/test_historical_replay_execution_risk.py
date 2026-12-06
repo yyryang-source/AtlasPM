@@ -77,6 +77,30 @@ class CashPretradeRiskTests(unittest.TestCase):
                     self.assertAlmostEqual(out["curve"][-1]["equity"]-10000,
                         sum(r["overnight_pnl"]+r["intraday_pnl"]-r["trade_cost"] for r in out["curve"]))
 
+    def test_known_buy_costs_respect_remaining_drawdown_budget(self):
+        for execution in (False, True):
+            with self.subTest(execution=execution):
+                p=fixture()
+                p.update(initial_cash=10000,cash_reserve=.1,fee_bps=100,slippage_bps=100,
+                    top_k=2,rebalance_sessions=1,risk_policy={"max_drawdown":.001},
+                    position_lifecycle={"stop_loss":.1,"take_profit":2.,"max_holding_sessions":1,"exit_scope":"position"})
+                for row in p["sessions"]:
+                    row["open"]={"AAA":10.,"BBB":10.}
+                    row["close"]={"AAA":10.,"BBB":10.}
+                    row["volume"]={"AAA":1000000,"BBB":1000000}
+                if execution:
+                    p["execution_policy"]={"max_participation":.25,"impact_bps_at_full_participation":500.,"fill_fraction":1.}
+                result=replay(p)
+                entries=[t for t in result["trades"] if t["side"]=="BUY"]
+                self.assertGreater(len(entries),0)
+                self.assertLessEqual(sum(t["cost"] for t in entries),10.+1e-9)
+                self.assertGreaterEqual(result["curve"][1]["equity"],9990.-1e-9)
+                self.assertNotIn("REPLAY_DRAWDOWN_LIMIT",result["risk_audit"][1]["breaches"])
+                # Exit cost may consume the remaining budget. Protecting the
+                # drawdown limit must never veto the following liquidation.
+                self.assertTrue(any(t["side"]=="SELL" for t in result["trades"]))
+                self.assertEqual(result["curve"][-1]["holdings"],{})
+
     def test_risk_limited_buys_do_not_prevent_liquidation(self):
         p=fixture()
         p.update(initial_cash=10000,cash_reserve=.1,fee_bps=100,slippage_bps=100,

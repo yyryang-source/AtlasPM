@@ -8,6 +8,8 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -234,6 +236,22 @@ class ReviewedAdmissionTests(unittest.TestCase):
         self.assertFalse(report["real_data_training_performed"])
         self.assertGreater(report["metrics"]["ridge"]["samples"],0)
         self.assertNotIn("predictions",report)
+
+    def test_real_module_cli_preserves_context_identity_for_training_and_inference(self):
+        key=self.request()
+        self.approve(key)
+        def invoke(*action):
+            result=subprocess.run([sys.executable,"-m","atlaspm.research.reviewed_training",
+                "--registry",str(self.db),*action],capture_output=True,text=True,timeout=30,check=False)
+            self.assertEqual(result.returncode,0,result.stderr)
+            return json.loads(result.stdout)
+        report=invoke("train",key)
+        self.assertTrue(report["training_data_authorized"])
+        self.assertFalse(report["real_data_training_performed"])
+        fold=report["folds"][-1]
+        predicted=invoke("predict",key,"--artifact-id",fold["model_artifact_ids"]["ridge"],"--session-date",fold["test_start"])
+        self.assertGreater(len(predicted["predictions"]),0)
+        self.assertFalse(predicted["trade_authorized"])
 
     def test_revocation_at_final_publication_is_checked_under_registry_transaction(self):
         key=self.request()

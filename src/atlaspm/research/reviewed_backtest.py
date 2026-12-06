@@ -74,6 +74,9 @@ def _dataset(payload, config):
     if not isinstance(sessions, list) or not 2 <= len(sessions) <= MAX_SESSIONS:
         raise ValueError("REVIEWED_BACKTEST_SESSION_BUDGET")
     first, last = date.fromisoformat(sessions[0]["date"]), date.fromisoformat(sessions[-1]["date"])
+    now = datetime.now(UTC)
+    if last > now.date():
+        raise ValueError("REVIEWED_BACKTEST_HISTORY_NOT_YET_OBSERVED")
     if not 0 < (last-first).days <= 366 or payload["price_adjustment"] != "unadjusted":
         raise ValueError("REVIEWED_BACKTEST_UNADJUSTED_BOUNDED_SCOPE_REQUIRED")
     # Validate the existing typed panel contract without renaming identities or
@@ -109,6 +112,8 @@ def _dataset(payload, config):
         raise ValueError("REVIEWED_BACKTEST_UNIVERSE_NOT_PRIOR_KNOWN")
     for session, (_, opening, closing) in zip(sessions, expected, strict=True):
         decision = timestamp(session["close_at"], "decision_at")
+        if decision > now or closing > now:
+            raise ValueError("REVIEWED_BACKTEST_HISTORY_NOT_YET_OBSERVED")
         if (timestamp(session["open_at"], "open_at") != opening or not 0 <= (decision-closing).total_seconds() <= 4*3600
             or decision.date() != closing.date()):
             raise ValueError("REVIEWED_BACKTEST_SESSION_CLOCK_MISMATCH")
@@ -333,4 +338,6 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Keep verified context identity canonical under `python -m` as well.
+    from atlaspm.research.reviewed_backtest import main as canonical_main
+    raise SystemExit(canonical_main())

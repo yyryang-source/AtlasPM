@@ -13,6 +13,9 @@ from atlaspm.execution.oms_controls import chain_audit_events, post_fill_risk_sn
 
 def replay(payload, *, _reviewed_context=None):
     if _reviewed_context is not None:
+        from atlaspm.research.reviewed_backtest import ReviewedReplayContext
+        if type(_reviewed_context) is not ReviewedReplayContext:
+            raise ValueError("REVIEWED_REPLAY_CONTEXT_REQUIRED")
         _reviewed_context.verify_payload(payload)
     elif payload.get("mode") != "synthetic" or payload.get("synthetic_fixture") is not True:
         raise ValueError("REAL_HISTORY_NOT_APPROVED")
@@ -152,7 +155,17 @@ def replay(payload, *, _reviewed_context=None):
         gross = marked_gross(op)
         equity = cash+sum(v for _,v in pending)+gross
         capacity = max(0., limit*equity-gross)
-        return min(qty, max(0, floor(capacity/(mark+limit*(unit-mark)))))
+        allowed = min(qty, max(0, floor(capacity/(mark+limit*(unit-mark)))))
+        # Known transaction costs must also fit the remaining drawdown budget.
+        # Recompute against the historical peak after earlier child fills;
+        # even a zero-cost buy is refused if the account is already below it.
+        drawdown_budget = equity-peak*(1-drawdown_limit)
+        if drawdown_budget < 0:
+            return 0
+        cost = unit-mark
+        if cost > 0:
+            allowed = min(allowed, max(0, floor(drawdown_budget/cost)))
+        return allowed
     for i, row in enumerate(sessions):
         day = date.fromisoformat(row["date"])
         opening = timestamp(row["open_at"], "open_at")
