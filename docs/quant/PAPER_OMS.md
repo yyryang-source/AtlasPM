@@ -36,13 +36,41 @@ The replayer checks the fully approved multi-asset plan at startup, including th
 
 ## Combined portfolio accounting
 
-Stock sales create **unsettled receivables**, not spendable cash. Only explicit SETTLE_SALE events convert a matching sale fill to settled cash, once and after the execution date. No real holiday or T+1 calendar is enforced yet.
+Stock, existing long-option and explicitly unencumbered Treasury sales create **unsettled receivables**, not spendable cash. Only explicit SETTLE_SALE events convert a matching sale fill to settled cash, once and after the execution date. No real holiday or T+1 calendar is enforced yet.
 
 Stock and Treasury purchases draw settled cash, reserving existing unsettled payables. Any new margin borrowing is only hypothetical, only on eligible margin accounts with explicit plan opt-in. Long put premiums consume cash; short option writing is not implemented. Margin repayment reduces settled cash and principal together and cannot silently create a replacement borrowing.
 
 Every unique journal event triggers an independent ledger check: marked equity from holdings, settled cash and receivables less liabilities must equal opening equity plus fill-versus-mark changes and fees. A discrepancy halts processing.
 
 Treasury collateral credit is **reported only**. It never becomes a new cash balance, and acquiring more Treasury face does not generate extra collateral credit without independent broker confirmation.
+
+`SELL_OPTION` identifies an opening-ledger long call or put with `identifier`,
+whole `contracts`, `limit_premium`, explicit `trading_permission: true` and an
+approved total `fee`. Accounting uses the held contract's actual multiplier.
+It rejects oversells, new contracts proposed in the same batch, expired contracts
+and expiration-day sales. Closing a hedge retains the post-trade stress and
+gross-budget veto; the word "close" does not establish risk reduction.
+
+`SELL_TREASURY` uses an existing identifier, whole-dollar `face_value`,
+`dirty_price_per_100` and total `fee`. The opening position must separately
+declare `collateral.status: INELIGIBLE`, `source: broker` and
+`encumbrance_status: UNENCUMBERED`. Ineligibility alone never proves that an
+asset is free to sell. These remain unverified snapshot inputs in this offline
+replay. An eligible, encumbered or unknown holding is blocked; the replay does
+not invent collateral release or revised broker buying power. Treasury exits
+must occur on the opening ledger's UTC date: the existing constant-face coupon
+replayer cannot account for interim dated inventory changes. Later exits need a
+fresh reconciled ledger that carries prior coupons and receivables.
+
+Both exits support partial fills, price floors, cumulative fee caps, exact
+inventory reductions, full zero-position removal, prefix recovery, duplicate
+suppression and later settlement through the existing OMS. All new direct
+FILL events now enforce elapsed account/mark/preview/market age, as MATCH does.
+All events must occur at or after the ledger valuation. Settlement and lifecycle
+cash flows may occur later without pretending that the original quote refreshed.
+Identical execution retries remain idempotent after the quote expires. The
+13-event fixture uses seconds after valuation so every new fill is within its
+unchanged 60-second policy.
 
 ## Synthetic example outcome
 

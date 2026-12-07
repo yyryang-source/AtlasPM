@@ -41,7 +41,8 @@ def _order_quantity(leg: dict[str, Any]) -> float:
     action = leg["action"]
     field = {
         "BUY_EQUITY": "shares", "SELL_EQUITY": "shares",
-        "BUY_TREASURY": "face_value", "BUY_PUT": "contracts",
+        "BUY_TREASURY": "face_value", "SELL_TREASURY": "face_value",
+        "BUY_PUT": "contracts", "SELL_OPTION": "contracts",
         "REPAY_MARGIN": "amount",
     }[action]
     return _number(leg.get(field), field, positive=True)
@@ -50,6 +51,7 @@ def _order_quantity(leg: dict[str, Any]) -> float:
 
 
 _LIFECYCLE_TYPES={"OPTION_EXPIRY","OPTION_DELIVERY","TREASURY_LIFECYCLE"}
+_SALE_ACTIONS = {"SELL_EQUITY", "SELL_TREASURY", "SELL_OPTION"}
 
 
 def _load_lifecycle_history(journal, kind):
@@ -162,13 +164,25 @@ def replay_paper_orders(
     treasury_states={}
     lifecycle_records=[]
 
+    def require_fresh_risk_snapshot(timestamp):
+        elapsed = (timestamp - valuation_at).total_seconds()
+        oldest = max(plan["broker_snapshot"]["data_age_seconds"],
+                     plan["basket_preview"]["age_seconds"],
+                     plan["market"]["oldest_quote_age_seconds"],
+                     (valuation_at - _timestamp(raw_account["snapshot_at"], "snapshot_at")).total_seconds(),
+                     *(p.get("mark_age_seconds", 0) for p in raw_account["positions"]),
+                     *(leg["quote_age_seconds"] for leg in plan["legs"] if leg["action"] == "BUY_PUT"))
+        if (elapsed < 0 or elapsed + oldest > plan["policy"]["max_data_age_seconds"]
+                or elapsed + oldest > ledger_payload["max_mark_age_seconds"]):
+            raise ValueError("EXECUTION_RISK_SNAPSHOT_STALE_OR_FUTURE")
+
     def pending_stock_value():
         return sum(d["shares"]*d["mark"] for d in option_deliveries.values() if d["state"]=="PENDING")
 
     def marked_equity() -> tuple[float, list[dict[str, Any]]]:
         valued = [
             _position(raw, account_id) for raw in positions.values()
-            if raw["type"] != "equity" or raw["shares"] > 0
+            if raw[{"equity": "shares", "treasury": "face_value", "option": "contracts"}[raw["type"]]] != 0
         ]
         marked = (
             sum(p["market_value"] for p in valued) + cash + receivable
@@ -304,7 +318,7 @@ def replay_paper_orders(
             pos=positions.get(key)
             previous=treasury_states.get(identifier)
             terms=history.terms.get(identifier)
-            opening=date.fromisoformat(ledger_payload["valuation_at"][:10])
+            opening=valuation_at.date()
             day=at.date()
             if terms is None or (pos is None and previous is None) or day<=opening:
                 raise ValueError("OMS_TREASURY_TERMS_OR_HOLDING_REQUIRED")
@@ -314,7 +328,7 @@ def replay_paper_orders(
                 if (terms.maturity.isoformat()!=pos["maturity_date"] or terms.annual_coupon_rate!=pos["coupon_rate"]
                         or any(payment.scheduled_on==opening for payment in history.payments[identifier])):
                     raise ValueError("OMS_TREASURY_TERMS_OR_OPENING_ENTITLEMENT_MISMATCH")
-                if any(fill["action"]=="BUY_TREASURY" and
+                if any(fill["action"] in {"BUY_TREASURY", "SELL_TREASURY"} and
                        next(leg["identifier"] for leg in plan["legs"] if leg["leg_id"]==fill["leg_id"])==identifier
                        and datetime.fromisoformat(fill["timestamp"]).date()!=opening for fill in fill_records.values()):
                     raise ValueError("OMS_TREASURY_POST_OPENING_PURCHASE_UNSUPPORTED")
@@ -371,6 +385,8 @@ def replay_paper_orders(
         if isinstance(seq, bool) or not isinstance(seq, int) or seq <= sequence:
             raise ValueError("Unique journal sequences must be strictly increasing integers")
         timestamp = _timestamp(e.get("timestamp"), "event.timestamp")
+        if timestamp < valuation_at:
+            raise ValueError("OMS_EVENT_PRECEDES_LEDGER_VALUATION")
         if last_time is not None and timestamp < last_time:
             raise ValueError("Journal timestamps must not move backward")
         sequence, last_time = seq, timestamp
@@ -406,15 +422,8 @@ def replay_paper_orders(
                 raise ValueError("EXECUTION_MATCH_EVENT_CONTRACT")
             execution_estimate = match_execution_order(leg, state, e["quote"], timestamp)
             if execution_estimate.get("reason") not in {"WINDOW_EXPIRED", "QUOTE_ALREADY_CONSUMED"}:
-                elapsed = (timestamp - valuation_at).total_seconds()
-                oldest = max(plan["broker_snapshot"]["data_age_seconds"],
-                             plan["basket_preview"]["age_seconds"],
-                             plan["market"]["oldest_quote_age_seconds"],
-                             (valuation_at - _timestamp(raw_account["snapshot_at"], "snapshot_at")).total_seconds(),
-                             *(p.get("mark_age_seconds", 0) for p in raw_account["positions"]))
-                if (elapsed < 0 or elapsed + oldest > plan["policy"]["max_data_age_seconds"]
-                        or elapsed + oldest > ledger_payload["max_mark_age_seconds"]
-                        or _timestamp(e["quote"]["observed_at"], "observed_at") < valuation_at):
+                require_fresh_risk_snapshot(timestamp)
+                if _timestamp(e["quote"]["observed_at"], "observed_at") < valuation_at:
                     raise ValueError("EXECUTION_RISK_SNAPSHOT_STALE_OR_FUTURE")
                 original_mark = positions["equity", leg["identifier"]]["mark_price"]
                 quote = e["quote"]
@@ -520,13 +529,20 @@ def replay_paper_orders(
                 continue
             if prior_state not in {"SUBMITTED", "ACCEPTED", "PARTIALLY_FILLED", "CANCEL_REQUESTED"}:
                 raise ValueError("Cannot apply a fill to a non-open paper order")
+            if state["action"] == "SELL_OPTION" and timestamp.date().isoformat() >= positions["option", leg["identifier"]]["expiration_date"]:
+                raise ValueError("OPTION_EXIT_EXPIRY_REQUIRES_LIFECYCLE")
+            if state["action"] == "SELL_TREASURY" and timestamp.date() != valuation_at.date():
+                raise ValueError("TREASURY_EXIT_REQUIRES_OPENING_DATE_FOR_CONSTANT_FACE_LIFECYCLE")
+            require_fresh_risk_snapshot(timestamp)
             quantity = _number(e.get("quantity"), "fill.quantity", positive=True)
             if quantity > state["requested_quantity"] - state["filled_quantity"] + 1e-8:
                 raise ValueError("Fill quantity exceeds remaining approved order")
-            if state["action"] in {"BUY_EQUITY", "SELL_EQUITY", "BUY_PUT"} and quantity != int(quantity):
+            if state["action"] in {"BUY_EQUITY", "SELL_EQUITY", "BUY_PUT", "SELL_OPTION", "SELL_TREASURY"} and quantity != int(quantity):
                 raise ValueError("Shares/contracts must fill in whole units")
             fee = _number(e.get("fee", 0), "fill.fee")
             action = state["action"]
+            if action in {"SELL_TREASURY", "SELL_OPTION"} and state["fees_paid"] + fee > leg.get("fee", 0) + 1e-8:
+                raise ValueError("EXIT_FEES_EXCEED_APPROVED_BUDGET")
             if action == "REPAY_MARGIN":
                 if "price" in e or fee != 0:
                     raise ValueError("Margin repayment fill has no price or fee")
@@ -559,16 +575,47 @@ def replay_paper_orders(
                         pos["shares"] -= quantity
                         receivable += notional - fee
                         delta = quantity * (price - mark) - fee
-                elif action == "BUY_TREASURY":
+                elif action in {"BUY_TREASURY", "SELL_TREASURY"}:
                     limit = _number(leg["dirty_price_per_100"], "dirty_price_per_100", positive=True)
-                    if price > limit + 1e-9:
+                    if action == "BUY_TREASURY" and price > limit + 1e-9:
                         raise ValueError("Treasury fill price worse than approved dirty limit")
                     pos = positions["treasury", leg["identifier"]]
                     dirty_mark = pos["clean_price_per_100"] + pos["accrued_interest_per_100"]
                     notional = quantity * price / 100.0
-                    pos["face_value"] += quantity
-                    delta = quantity * (dirty_mark - price) / 100.0 - fee
+                    if action == "SELL_TREASURY":
+                        if price + 1e-9 < limit or quantity > pos["face_value"]:
+                            raise ValueError("TREASURY_EXIT_LIMIT_OR_INVENTORY")
+                        if timestamp.date().isoformat() >= pos["maturity_date"]:
+                            raise ValueError("TREASURY_EXIT_MATURITY_REQUIRES_LIFECYCLE")
+                        collateral = pos.get("collateral", {})
+                        if (collateral.get("status") != "INELIGIBLE"
+                                or collateral.get("encumbrance_status") != "UNENCUMBERED"
+                                or collateral.get("source") != "broker"):
+                            raise ValueError("TREASURY_EXIT_COLLATERAL_RELEASE_UNVERIFIED")
+                        if fee > notional:
+                            raise ValueError("Sale fee exceeds proceeds")
+                        if abs(price / dirty_mark - 1) * 10000 > plan["policy"]["max_limit_mark_deviation_bps"] + 1e-8:
+                            raise ValueError("TREASURY_EXIT_FILL_OUTSIDE_APPROVED_MARK_BAND")
+                        pos["face_value"] -= quantity
+                        receivable += notional - fee
+                        delta = quantity * (price - dirty_mark) / 100.0 - fee
+                    else:
+                        pos["face_value"] += quantity
+                        delta = quantity * (dirty_mark - price) / 100.0 - fee
                     # The original broker collateral credit stays unchanged.
+                elif action == "SELL_OPTION":
+                    limit = _number(leg["limit_premium"], "limit_premium", positive=True)
+                    pos = positions["option", leg["identifier"]]
+                    if price + 1e-9 < limit or quantity > pos["contracts"]:
+                        raise ValueError("OPTION_EXIT_LIMIT_OR_INVENTORY")
+                    notional = quantity * pos["multiplier"] * price
+                    if fee > notional:
+                        raise ValueError("Sale fee exceeds proceeds")
+                    if abs(price / pos["mark_premium"] - 1) * 10000 > plan["policy"]["max_limit_mark_deviation_bps"] + 1e-8:
+                        raise ValueError("OPTION_EXIT_FILL_OUTSIDE_APPROVED_MARK_BAND")
+                    pos["contracts"] -= quantity
+                    receivable += notional - fee
+                    delta = quantity * pos["multiplier"] * (price - pos["mark_premium"]) - fee
                 elif action == "BUY_PUT":
                     limit = _number(leg["limit_premium"], "limit_premium", positive=True)
                     if price > limit + 1e-9:
@@ -590,7 +637,7 @@ def replay_paper_orders(
                     delta = quantity * leg["multiplier"] * (pos["mark_premium"] - price) - fee
                 else:
                     raise ValueError("Unsupported paper OMS fill action")
-                if action != "SELL_EQUITY":
+                if action not in _SALE_ACTIONS:
                     spending = notional + fee
                     free = max(cash - payable, 0.0)
                     spend_cash = min(spending, free)
@@ -617,15 +664,15 @@ def replay_paper_orders(
                 "leg_id": leg_id, "action": action,
                 "quantity": quantity, "price": e.get("price"), "fee": fee,
                 "timestamp": timestamp.isoformat(),
-                "settled": False if action == "SELL_EQUITY" else None,
-                "net_sale_receivable": notional - fee if action == "SELL_EQUITY" else None,
+                "settled": False if action in _SALE_ACTIONS else None,
+                "net_sale_receivable": notional - fee if action in _SALE_ACTIONS else None,
             }
         elif event_type == "SETTLE_SALE":
             exec_id = _text(e.get("execution_id"), "settle.execution_id")
             if exec_id not in fill_records:
                 raise ValueError("Cannot settle unknown execution")
             fill = fill_records[exec_id]
-            if fill["action"] != "SELL_EQUITY" or fill["leg_id"] != leg_id:
+            if fill["action"] not in _SALE_ACTIONS or fill["leg_id"] != leg_id:
                 raise ValueError("SETTLE_SALE must identify matching sell execution")
             if exec_id in settled_executions:
                 raise ValueError("Sale execution cannot settle twice")

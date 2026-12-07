@@ -1,7 +1,7 @@
 """Single-account, multi-asset *proposal* planner. Never places orders.
 
-Supports existing long stocks, existing UST positions, new long protective puts,
-and repayment of existing margin debt. Orders are hypothetical and immutable.
+Supports existing long stocks/USTs, existing long option exits, new protective
+puts, and margin repayment. Orders are hypothetical and immutable.
 All brokerage previews in JSON are untrusted simulation inputs.
 """
 
@@ -127,7 +127,7 @@ def propose_multi_asset_batch(
         leg = _obj(raw_leg, f"legs[{i}]")
         validate_execution_policy(leg)
         action = leg.get("action")
-        if action not in {"BUY_EQUITY", "SELL_EQUITY", "BUY_TREASURY", "BUY_PUT", "REPAY_MARGIN"}:
+        if action not in {"BUY_EQUITY", "SELL_EQUITY", "BUY_TREASURY", "SELL_TREASURY", "BUY_PUT", "SELL_OPTION", "REPAY_MARGIN"}:
             raise ValueError(f"Unsupported leg action: {action}")
         leg_id = _id(leg.get("leg_id"), f"legs[{i}].leg_id")
         if any(x["leg_id"] == leg_id for x in order_legs):
@@ -166,11 +166,11 @@ def propose_multi_asset_batch(
                 settled_cash -= notional + fee
                 expected_nlv_delta += qty * (mark - limit) - fee
                 effect = "SETTLED_CASH_OUTFLOW"
-        elif action == "BUY_TREASURY":
+        elif action in {"BUY_TREASURY", "SELL_TREASURY"}:
             identifier = _id(leg.get("identifier"), f"{leg_id}.identifier")
             key = ("treasury", identifier)
             if key not in initial_keys:
-                raise ValueError("Only existing, matched CUSIP Treasury positions can be enlarged")
+                raise ValueError("Only existing, matched CUSIP Treasury positions can be traded")
             pos = source_by_key[key]
             dirty_mark = _num(pos["clean_price_per_100"], "clean_price_per_100", positive=True) + _num(pos["accrued_interest_per_100"], "accrued_interest_per_100")
             if _num(pos["mark_age_seconds"], "Treasury mark age") > max_age:
@@ -180,10 +180,50 @@ def propose_multi_asset_batch(
             if abs(dirty_limit / dirty_mark - 1) * 10000 > max_deviation + 1e-8:
                 blockers.append("TREASURY_DIRTY_LIMIT_FAR_FROM_MARK")
             notional = face * dirty_limit / 100
-            settled_cash -= notional + fee
-            pos["face_value"] += face
-            expected_nlv_delta += face * (dirty_mark - dirty_limit) / 100 - fee
-            effect = "SETTLED_CASH_OUTFLOW_NO_ADDITIONAL_COLLATERAL_CREDIT"
+            if action == "SELL_TREASURY":
+                if face != int(face) or face > pos["face_value"]:
+                    raise ValueError("TREASURY_EXIT_EXCEEDS_HELD_WHOLE_FACE")
+                if pos["maturity_date"] <= ledger["valuation_at"][:10]:
+                    raise ValueError("TREASURY_EXIT_MATURITY_REQUIRES_LIFECYCLE")
+                collateral = pos.get("collateral", {})
+                if (collateral.get("status") != "INELIGIBLE"
+                        or collateral.get("encumbrance_status") != "UNENCUMBERED"
+                        or collateral.get("source") != "broker"):
+                    blockers.append("TREASURY_EXIT_REQUIRES_EXPLICIT_UNENCUMBERED_POSITION")
+                if fee > notional:
+                    blockers.append("SELL_FEE_EXCEEDS_PROCEEDS")
+                pos["face_value"] -= face
+                receivable += notional - fee
+                expected_nlv_delta += face * (dirty_limit - dirty_mark) / 100 - fee
+                effect = "UNSETTLED_RECEIVABLE_INCREASE_NO_COLLATERAL_RELEASE"
+            else:
+                settled_cash -= notional + fee
+                pos["face_value"] += face
+                expected_nlv_delta += face * (dirty_mark - dirty_limit) / 100 - fee
+                effect = "SETTLED_CASH_OUTFLOW_NO_ADDITIONAL_COLLATERAL_CREDIT"
+        elif action == "SELL_OPTION":
+            identifier = _id(leg.get("identifier"), f"{leg_id}.identifier")
+            pos = source_by_key.get(("option", identifier))
+            contracts = _integer(leg.get("contracts"), f"{leg_id}.contracts")
+            premium = _num(leg.get("limit_premium"), f"{leg_id}.limit_premium", positive=True)
+            if ("option", identifier) not in initial_keys or pos is None or pos["contracts"] < contracts:
+                raise ValueError("OPTION_EXIT_REQUIRES_EXISTING_LONG_CONTRACTS")
+            if date.fromisoformat(pos["expiration_date"]) <= date.fromisoformat(ledger["valuation_at"][:10]):
+                raise ValueError("OPTION_EXIT_EXPIRED_OR_EXPIRY_DAY_REQUIRES_LIFECYCLE")
+            mark = _num(pos["mark_premium"], "option.mark_premium", positive=True)
+            if pos["mark_age_seconds"] > max_age:
+                blockers.append("TRADED_OPTION_MARK_STALE")
+            if abs(premium / mark - 1) * 10000 > max_deviation + 1e-8:
+                blockers.append("OPTION_EXIT_LIMIT_FAR_FROM_MARK")
+            if leg.get("trading_permission") is not True:
+                blockers.append("OPTIONS_PERMISSION_MISSING")
+            notional = contracts * pos["multiplier"] * premium
+            if fee > notional:
+                blockers.append("SELL_FEE_EXCEEDS_PROCEEDS")
+            pos["contracts"] -= contracts
+            receivable += notional - fee
+            expected_nlv_delta += contracts * pos["multiplier"] * (premium - mark) - fee
+            effect = "UNSETTLED_RECEIVABLE_INCREASE_LONG_OPTION_CLOSE"
         elif action == "BUY_PUT":
             option_id = _id(leg.get("identifier"), f"{leg_id}.identifier")
             underlying = _id(leg.get("underlying"), f"{leg_id}.underlying")
@@ -281,7 +321,7 @@ def propose_multi_asset_batch(
 
     projected: list[dict[str, Any]] = []
     for (kind, identifier), raw_pos in source_by_key.items():
-        if kind == "equity" and raw_pos["shares"] <= 0:
+        if raw_pos[{"equity": "shares", "treasury": "face_value", "option": "contracts"}[kind]] == 0:
             continue
         projected.append(_position(raw_pos, account_id))
 
@@ -358,7 +398,9 @@ def propose_multi_asset_batch(
             "BUY_EQUITY": "ADD_EQUITY",
             "SELL_EQUITY": "REDUCE_EQUITY",
             "BUY_TREASURY": "BUY_TREASURY",
+            "SELL_TREASURY": "REDUCE_TREASURY",
             "BUY_PUT": "BUY_PROTECTIVE_PUT",
+            "SELL_OPTION": "CLOSE_LONG_OPTION",
             "REPAY_MARGIN": "REPAY_MARGIN",
         }[action]
         gate_payload = {
@@ -379,6 +421,8 @@ def propose_multi_asset_batch(
                 "quote_age_seconds": original["quote_age_seconds"],
                 "premium_and_fees": row["notional"] + row["estimated_fee"],
             }
+        if action == "SELL_OPTION":
+            gate_payload["intent"]["trading_permission"] = original.get("trading_permission")
         verdict = assess_institutional_intent(gate_payload)
         gate_verdicts.append({
             "leg_id": row["leg_id"], "action": action,
