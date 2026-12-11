@@ -688,11 +688,12 @@ def local_specialist_tasks(tasks, *, as_of):
         "fundamental_local":{"start","end","symbols","path"},
         "options_local":{"path","sha256","retrieved_at","ticker"},
         "option_chain":{"contracts","quotes","settlements","request","rights_reviewed"},
+        "industry":{"start","end","symbols","industry_csv","availability_csv","evidence","portfolio"},
         "sec_local":{"start","end","symbols"},
         "bond_local":{"start","end","symbols"},
         "factor_local":{"start","end","symbols","dataset"}}
     blocked={"ibkr","unusual_whales","sec","fred","federal_reserve","treasury","finra","msrb",
-             "sp_dji","msci","ftse_russell","sp_ratings","moodys","fitch","industry","bond"}
+             "sp_dji","msci","ftse_russell","sp_ratings","moodys","fitch","bond"}
     for task in tasks:
         if not isinstance(task,dict) or set(task)!={"route","params"} or not isinstance(task["params"],dict):
             raise ValueError("INVALID_SPECIALIST_TASK")
@@ -746,6 +747,9 @@ def local_specialist_tasks(tasks, *, as_of):
                 report.update(numeric_eligible=False,external_ai_allowed=False,
                     rights_status="operator_attested_not_independently_verified",
                     signal_block_reason="OPTION_MODEL_DIAGNOSTICS_NOT_CALIBRATED_RETURN_FORECAST")
+            elif route=="industry":
+                from atlaspm.research.industry_research import review as industry_review
+                report=industry_review(**args,as_of=cutoff)
             elif route=="macro_local":
                 from atlaspm.data.provider_policy import require_enabled
                 from atlaspm.data.api_gateway import Response
@@ -896,6 +900,15 @@ def specialist_decision_receipt(task, result, *, security_id, identity, as_of, _
         elif identity["asset_type"]=="option":
             selected=[row for row in modeled if row["contract_id"]==native]
         version=report["schema"]
+    elif route=="industry":
+        category="industry"
+        if _timestamp(report["as_of"])!=_timestamp(as_of):
+            raise ValueError("INDUSTRY_RESEARCH_CONTEXT_MISMATCH")
+        if (report["status"]=="DESCRIPTIVE_INDUSTRY_RESEARCH_COMPLETED"
+                and identity["asset_type"]=="stock" and report["identity"].get(native)==security_id):
+            selected=[row for row in report["industries"] if native in row["current_members"]
+                      and any(v["status"]=="AVAILABLE" for v in row["returns"].values())]
+        version=report["schema"]
     elif route=="treasury_local":
         category="bond"; provider="treasury"
         if native==args["cusip"]==report["cusip"]:
@@ -1011,11 +1024,11 @@ def validate_local_bindings(bindings):
     from atlaspm.research.financial_events import KINDS
     allowed={
         "volume_anomaly":{"technical_local","factor_local","artifact_decision","regime_local"},
-        "price_move":{"technical_local","factor_local","artifact_decision","regime_local"},
+        "price_move":{"technical_local","factor_local","artifact_decision","regime_local","industry"},
         "corporate_action":{"sec_local","fundamental_local"},
         "default":{"credit_history","bond_local"},
         "credit_withdrawal":{"credit_history"},
-        "position_risk":{"technical_local","credit_history","treasury_local","option_chain"},
+        "position_risk":{"technical_local","credit_history","treasury_local","option_chain","industry"},
         "sec_disclosure":{"sec_local","fundamental_local"},
         "earnings":{"fundamental_local"},
         "earnings_forecast":{"institutional"},
@@ -1028,7 +1041,7 @@ def validate_local_bindings(bindings):
         "macro_release":{"macro_local","regime_local"},
         "rate_decision":{"macro_local","regime_local","treasury_local"},
         "options_flow":{"options_local","option_chain"},
-        "index_change":{"factor_local","factor_diagnostics","artifact_decision"},
+        "index_change":{"factor_local","factor_diagnostics","artifact_decision","industry"},
     }
     if not isinstance(bindings,list) or len(bindings)>16:
         raise ValueError("LOCAL_BINDING_CAPACITY")
