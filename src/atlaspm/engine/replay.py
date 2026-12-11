@@ -11,9 +11,15 @@ from atlaspm.engine.contracts import finite, timestamp, validate_candidates
 from atlaspm.execution.oms_controls import chain_audit_events, post_fill_risk_snapshot
 
 
-def replay(payload):
-    if payload.get("mode") != "synthetic" or payload.get("synthetic_fixture") is not True:
+def replay(payload, *, _reviewed_context=None):
+    if _reviewed_context is not None:
+        from atlaspm.research.reviewed_backtest import ReviewedReplayContext
+        if type(_reviewed_context) is not ReviewedReplayContext:
+            raise ValueError("REVIEWED_REPLAY_CONTEXT_REQUIRED")
+        _reviewed_context.verify_payload(payload)
+    elif payload.get("mode") != "synthetic" or payload.get("synthetic_fixture") is not True:
         raise ValueError("REAL_HISTORY_NOT_APPROVED")
+    candidate_validator=validate_candidates if _reviewed_context is None else _reviewed_context.validate_candidates
     cash = initial = finite(payload["initial_cash"], "initial_cash", minimum=0.01)
     fee = finite(payload.get("fee_bps", 5), "fee_bps", minimum=0) / 10000
     slip = finite(payload.get("slippage_bps", 5), "slippage_bps", minimum=0) / 10000
@@ -110,7 +116,17 @@ def replay(payload):
         if s not in prior_volume:
             raise ValueError("MISSING_PRIOR_SESSION_VOLUME")
         order = execute_order(s, side, qty, mark, budget, prior_volume[s], policy,
-                              fee, slip, f"SYN-{len(orders)+1}", str(day))
+                              fee, slip, f"{'SYN' if _reviewed_context is None else 'REVIEWED'}-{len(orders)+1}", str(day))
+        if side == "BUY" and not margin and risk_policy is not None:
+            unit = order["price"]*(1+fee)
+            allowed = bounded_cash_quantity(order["filled"], mark, unit)
+            if allowed < order["filled"]:
+                # execute_order is pure. Do not append a candidate fill that
+                # violates the independent account limit. Keep the original
+                # requested quantity/impact and constrain its funding instead.
+                order = execute_order(s, side, qty, mark, min(budget, allowed*unit), prior_volume[s], policy,
+                                      fee, slip, order["order_id"], str(day))
+                order["pretrade_risk_quantity_cap"] = allowed
         orders.append(order)
         return order
     optimizer = payload.get("optimizer")
@@ -131,6 +147,25 @@ def replay(payload):
         return margin.liability if margin else 0.
     def marked_gross(marks):
         return sum(q*marks[s] for s,q in holdings.items())
+    def bounded_cash_quantity(qty, mark, unit):
+        # Recompute after every prior sell/buy, including its actual costs.
+        # G + q*p <= L*(E - q*(unit-p)), for gross and stress independently.
+        # Sales and protective exits never pass through this admission gate.
+        limit = min(gross_limit, stress_limit/shock) if shock else gross_limit
+        gross = marked_gross(op)
+        equity = cash+sum(v for _,v in pending)+gross
+        capacity = max(0., limit*equity-gross)
+        allowed = min(qty, max(0, floor(capacity/(mark+limit*(unit-mark)))))
+        # Known transaction costs must also fit the remaining drawdown budget.
+        # Recompute against the historical peak after earlier child fills;
+        # even a zero-cost buy is refused if the account is already below it.
+        drawdown_budget = equity-peak*(1-drawdown_limit)
+        if drawdown_budget < 0:
+            return 0
+        cost = unit-mark
+        if cost > 0:
+            allowed = min(allowed, max(0, floor(drawdown_budget/cost)))
+        return allowed
     for i, row in enumerate(sessions):
         day = date.fromisoformat(row["date"])
         opening = timestamp(row["open_at"], "open_at")
@@ -139,7 +174,7 @@ def replay(payload):
             raise ValueError("INVALID_SESSION_TIMESTAMPS")
         if prior_day is not None and (day <= prior_day or opening <= prior_close):
             raise ValueError("SESSION_ORDER_OR_DUPLICATE")
-        if row.get("source") != "synthetic":
+        if _reviewed_context is None and row.get("source") != "synthetic":
             raise ValueError("UNVERIFIED_MARK_SOURCE")
         op = {s: finite(v, "open", minimum=.000001) for s,v in row["open"].items()}
         cl = {s: finite(v, "close", minimum=.000001) for s,v in row["close"].items()}
@@ -192,7 +227,7 @@ def replay(payload):
                 targets=(str(prior_day),prior_close,{}) if holdings else None
             elif targets is not None:
                 target_gross=sum(targets[2].values())
-                if target_gross>gross_limit or target_gross*shock>stress_limit:
+                if target_gross>gross_limit+1e-8 or target_gross*shock>stress_limit+1e-8:
                     targets=None
                     lifecycle_audit.append({"date":str(day),"kind":"TARGET_RISK_BLOCK"})
         reduction_only=reducing and not halted
@@ -260,6 +295,8 @@ def replay(payload):
                         order = submit(s, "BUY", requested, op[s], budget, day)
                         qty = order["filled"]
                         unit = order["price"]*(1+fee)
+                if not margin and risk_policy is not None and policy is None:
+                    qty = bounded_cash_quantity(qty, op[s], unit)
                 if qty:
                     cash=margin.pay_purchase(cash,qty*unit) if margin else cash-qty*unit
                     if lifecycle is not None:
@@ -310,7 +347,7 @@ def replay(payload):
         observed_candidates=None
         if position_scope and thesis_floor is not None and not halted:
             raw=row.get("signals",[])
-            observed_candidates=[] if raw==[] else validate_candidates(raw,as_of=closing,max_age_seconds=86400)
+            observed_candidates=[] if raw==[] else candidate_validator(raw,as_of=closing,max_age_seconds=86400)
             if any(c.symbol not in cl for c in observed_candidates):
                 raise ValueError("SIGNAL_MARK_MISSING")
         if risk_policy is not None:
@@ -358,7 +395,7 @@ def replay(payload):
                 else:
                     halted=True
             risk_events.append({"date":str(day),"timestamp":row["close_at"],
-                "kind":"SYNTHETIC_CLOSE_RISK_CHECK","breaches":breaches,
+                "kind":"SYNTHETIC_CLOSE_RISK_CHECK" if _reviewed_context is None else "REVIEWED_CLOSE_RISK_CHECK","breaches":breaches,
                 "halt_latched":halted,"gross_to_equity":snapshot["gross_to_net_liquidation"],
                 "stress_loss_fraction":snapshot["conservative_stress_loss_fraction"],
                 "drawdown":equity/peak-1,"remaining_positions":dict(holdings),
@@ -375,7 +412,7 @@ def replay(payload):
         if (not halted and not reducing and not pending_position_exit and i % cadence == 0
                 and not (missing_policy=="hold" and row.get("signals")==[])):
             candidates = (observed_candidates if observed_candidates is not None else
-                          validate_candidates(row["signals"], as_of=closing, max_age_seconds=86400))
+                          candidate_validator(row["signals"], as_of=closing, max_age_seconds=86400))
             if position_scope:
                 candidates=[c for c in candidates if c.symbol not in position_exits
                             and (thesis_floor is None or c.score>thesis_floor)]
@@ -391,7 +428,7 @@ def replay(payload):
                 # Retain held names in the optimization universe; no silent discard.
                 selected = [c for c in candidates if c in chosen or c.symbol in holdings]
                 result = rolling_target(selected, history, holdings, cash,
-                                        sum(v for _,v in pending), optimizer)
+                                        sum(v for _,v in pending), optimizer, as_of=closing.isoformat())
                 if result is not None:
                     allocations.append(dict(signal_date=str(day), **result))
                     targets = (str(day), closing, result["weights"])
@@ -400,7 +437,7 @@ def replay(payload):
     risk_chain,risk_root=chain_audit_events(risk_events) if risk_policy is not None else ([],None)
     return dict(research_only=True, live_execution_enabled=False,
                 approved_for_model_training=False, historical_security_identity_verified=False,
-                broker_order_submission_enabled=False, execution_model="synthetic_next_open_assumed_margin" if margin else "synthetic_next_open_cash_only",
+                broker_order_submission_enabled=False, execution_model="synthetic_next_open_assumed_margin" if margin else "synthetic_next_open_cash_only" if _reviewed_context is None else "reviewed_next_open_cash_simulation",
                 curve=curve, trades=trades, allocations=allocations, orders=orders, total_cost=total_cost,
                 total_return=prior_equity/initial-1, max_drawdown=min(p["drawdown"] for p in curve),
                 unexecuted_final_signal=targets is not None,

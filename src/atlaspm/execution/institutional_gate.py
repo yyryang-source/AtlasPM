@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 
 EXPOSURE_ADDS = {"ADD_EQUITY", "BUY_TREASURY"}
-RISK_REDUCTIONS = {"REDUCE_EQUITY", "REPAY_MARGIN"}
+RISK_REDUCTIONS = {"REDUCE_EQUITY", "REDUCE_TREASURY", "CLOSE_LONG_OPTION", "REPAY_MARGIN"}
 HEDGES = {"BUY_PROTECTIVE_PUT", "OPEN_PUT_SPREAD", "OPEN_COLLAR"}
 VALID_ACTIONS = EXPOSURE_ADDS | RISK_REDUCTIONS | HEDGES | {"HOLD"}
 RISK_STATES = ("NORMAL", "WATCH", "DE_RISK", "CRITICAL", "HALT")
@@ -176,6 +176,13 @@ def assess_institutional_intent(payload: Mapping[str, Any]) -> dict[str, Any]:
             blockers.append("ORDER_NOTIONAL_LIMIT_EXCEEDED")
 
     uses_treasury = intent.get("relies_on_treasury_collateral", False)
+    if action == "CLOSE_LONG_OPTION":
+        # Closing a protective option is not an unconditional reduction of
+        # portfolio risk. Preserve a post-trade budget and permission veto.
+        if stress > limits["max_stress_loss_fraction"] or gross > limits["max_gross_leverage"]:
+            blockers.append("OPTION_EXIT_POSTTRADE_RISK_BUDGET_EXCEEDED")
+        if intent.get("trading_permission") is not True:
+            blockers.append("OPTIONS_PERMISSION_MISSING")
     if not isinstance(uses_treasury, bool):
         raise ValueError("relies_on_treasury_collateral must be boolean")
     if uses_treasury:

@@ -314,7 +314,7 @@ def offline_release(*, checkpoint="local_data/runs/offline_rc.continuous.json"):
     data/model inference or real execution. A pause blocks new work between
     stages, but cannot interrupt an in-progress atomic local calculation.
     """
-    import json,tempfile
+    import tempfile
     from pathlib import Path
     from time import perf_counter,process_time
     from atlaspm.data.market_db import private_path
@@ -391,8 +391,8 @@ def offline_release(*, checkpoint="local_data/runs/offline_rc.continuous.json"):
         sum(row["overnight_pnl"]+row["intraday_pnl"]-row["trade_cost"] for row in replay["curve"]))<.01
     if paused():
         return result("PAUSED")
-    fixture=Path(__file__).resolve().parents[3]/"examples/unified_portfolio_synthetic.json"
-    single=run_fixture(json.loads(fixture.read_text(encoding="utf-8")))
+    from atlaspm.testing_fixtures import load as load_fixture
+    single=run_fixture(load_fixture())
     checks["existing_oms_flat"]=single["decision"]=="SYNTHETIC_EVENT_TO_FLAT_COMPLETE"
     checks["existing_oms_attribution"]=single.get("attribution",{}).get("reconciled") is True
     with tempfile.TemporaryDirectory(prefix="offline-oms-",dir=root) as temp:

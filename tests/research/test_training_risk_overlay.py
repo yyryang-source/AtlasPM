@@ -50,6 +50,11 @@ class RiskOverlayTests(unittest.TestCase):
     def test_latch_next_open_reduce_and_no_reentry(self):
         p=fixture()
         p["risk_policy"]={"max_stress_loss_fraction":.05,"equity_shock":.2}
+        # Pretrade admission now sizes within the stress cap. A real later
+        # mark move, not an oversized entry, must trigger the close halt.
+        symbol=p["sessions"][1]["signals"][0]["symbol"]
+        p["sessions"][1]["close"][symbol]=2*p["sessions"][1]["open"][symbol]
+        p["sessions"][2]["open"][symbol]=p["sessions"][1]["close"][symbol]
         r=replay(p)
         self.assertTrue(r["risk_halt_latched"])
         self.assertEqual([(t["date"],t["side"]) for t in r["trades"]],

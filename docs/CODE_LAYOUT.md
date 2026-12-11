@@ -22,6 +22,25 @@ AtlasPM groups source files by domain. Retained legacy imports use module-identi
 
 ## Migrated source files
 
+Current integrated entry points supplement the historical migration inventory:
+
+| Responsibility | Canonical files |
+| --- | --- |
+| Unified configuration and foreground service | `framework/configuration.py`, `framework/system_runtime.py`, `commands/runtime_cli.py` |
+| Trained model through reconciled synthetic feedback | `framework/trained_cycle.py`, existing `training_engine.py` / `training_artifacts.py` / `training_registry.py` |
+| Reviewed factor export and signed training scope | `research/reviewed_export.py`, `research/reviewed_training.py` |
+| PIT financial statements and valuation | `data/sec_fundamental_history.py`, `research/alpha_fundamentals.py` |
+| Disclosure recovery and one central evidence inbox | `research/disclosure_jobs.py`, `research/alpha_inbox.py`, `research/unified_alpha_ai.py` |
+| Dated Black–Litterman view mathematics | Existing `engine/allocation.py`, consumed by unified allocation and replay |
+| Quote-driven policy, independent child risk and accounting | `execution/order_algorithms.py`, existing `institutional_batch.py` / `paper_oms.py` |
+| Isolated installed-package acceptance inputs | `testing_fixtures/` (explicit synthetic entry points only) |
+| Source, full release, runtime and installation verification | `scripts/maintenance/audit_source.py`, `verify_release.py`, `verify_runtime.py`, `verify_wheel.py` |
+
+Optional dependencies remain lazy-loaded at their numerical entry points.
+Retained compatibility modules are not a second implementation. No module is
+deleted solely because a text search finds no direct caller: CLI imports,
+artifact compatibility and external consumers must be checked first.
+
 - `atlaspm.selection.us_market_universe` → `atlaspm.data.us_market_universe`
 - `atlaspm.selection.us_market_prices` → `atlaspm.data.us_market_prices`
 - `atlaspm.selection.us_market_quality` → `atlaspm.data.us_market_quality`

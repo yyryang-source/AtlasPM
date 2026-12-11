@@ -17,6 +17,7 @@ from typing import Any, Mapping
 from atlaspm.execution.institutional_batch import propose_multi_asset_batch
 from atlaspm.execution.institutional_ledger import build_institutional_ledger, _position, _timestamp
 from atlaspm.execution.oms_controls import chain_audit_events, post_fill_risk_snapshot, verify_audit_chain
+from atlaspm.execution.order_algorithms import initial_execution_state, match_execution_order, reduce_execution_order
 
 
 def _map(x: object, name: str) -> dict[str, Any]:
@@ -40,7 +41,8 @@ def _order_quantity(leg: dict[str, Any]) -> float:
     action = leg["action"]
     field = {
         "BUY_EQUITY": "shares", "SELL_EQUITY": "shares",
-        "BUY_TREASURY": "face_value", "BUY_PUT": "contracts",
+        "BUY_TREASURY": "face_value", "SELL_TREASURY": "face_value",
+        "BUY_PUT": "contracts", "SELL_OPTION": "contracts",
         "REPAY_MARGIN": "amount",
     }[action]
     return _number(leg.get(field), field, positive=True)
@@ -49,6 +51,7 @@ def _order_quantity(leg: dict[str, Any]) -> float:
 
 
 _LIFECYCLE_TYPES={"OPTION_EXPIRY","OPTION_DELIVERY","TREASURY_LIFECYCLE"}
+_SALE_ACTIONS = {"SELL_EQUITY", "SELL_TREASURY", "SELL_OPTION"}
 
 
 def _load_lifecycle_history(journal, kind):
@@ -121,6 +124,9 @@ def replay_paper_orders(
     payable = float(account["unsettled_payable"])
     debt = float(account["margin_debt"])
     financing_accrual = float(account["accrued_financing_interest"])
+    valuation_at = _timestamp(ledger_payload["valuation_at"], "valuation_at")
+    execution_marks = {}
+    execution_risk_checks = []
     expected_equity_change = 0.0
     orders: dict[str, dict[str, Any]] = {}
     for leg in plan["legs"]:
@@ -133,6 +139,11 @@ def replay_paper_orders(
             "filled_quantity": 0.0, "filled_notional": 0.0,
             "fees_paid": 0.0, "status": "NEW",
         }
+        execution = initial_execution_state(leg)
+        if execution is not None:
+            if _timestamp(execution["policy"]["start_at"], "execution.start_at") < valuation_at:
+                raise ValueError("EXECUTION_POLICY_PRECEDES_LEDGER_VALUATION")
+            orders[key]["execution_state"] = execution
     seen_events: dict[str, dict[str, Any]] = {}
     seen_exec: dict[str, dict[str, Any]] = {}
     fill_records: dict[str, dict[str, Any]] = {}
@@ -153,13 +164,25 @@ def replay_paper_orders(
     treasury_states={}
     lifecycle_records=[]
 
+    def require_fresh_risk_snapshot(timestamp):
+        elapsed = (timestamp - valuation_at).total_seconds()
+        oldest = max(plan["broker_snapshot"]["data_age_seconds"],
+                     plan["basket_preview"]["age_seconds"],
+                     plan["market"]["oldest_quote_age_seconds"],
+                     (valuation_at - _timestamp(raw_account["snapshot_at"], "snapshot_at")).total_seconds(),
+                     *(p.get("mark_age_seconds", 0) for p in raw_account["positions"]),
+                     *(leg["quote_age_seconds"] for leg in plan["legs"] if leg["action"] == "BUY_PUT"))
+        if (elapsed < 0 or elapsed + oldest > plan["policy"]["max_data_age_seconds"]
+                or elapsed + oldest > ledger_payload["max_mark_age_seconds"]):
+            raise ValueError("EXECUTION_RISK_SNAPSHOT_STALE_OR_FUTURE")
+
     def pending_stock_value():
         return sum(d["shares"]*d["mark"] for d in option_deliveries.values() if d["state"]=="PENDING")
 
     def marked_equity() -> tuple[float, list[dict[str, Any]]]:
         valued = [
             _position(raw, account_id) for raw in positions.values()
-            if raw["type"] != "equity" or raw["shares"] > 0
+            if raw[{"equity": "shares", "treasury": "face_value", "option": "contracts"}[raw["type"]]] != 0
         ]
         marked = (
             sum(p["market_value"] for p in valued) + cash + receivable
@@ -167,21 +190,33 @@ def replay_paper_orders(
         )
         return marked, valued
 
-    def risk_snapshot(event_id,leg_id,marked,valued):
-        nonlocal halted,halt_reason
-        risk_positions=list(valued)
+    def risk_at_execution_marks(marked, valued, *, projected_cash=None, projected_debt=None):
+        risk_positions = []
+        for pos in valued:
+            current = dict(pos)
+            if pos["type"] == "equity" and pos["identifier"] in execution_marks:
+                value = pos["shares"] * execution_marks[pos["identifier"]]
+                marked += value - pos["market_value"]
+                current.update(market_value=value, gross_notional=abs(value))
+            risk_positions.append(current)
         for delivery in option_deliveries.values():
             if delivery["state"]=="PENDING" and delivery["shares"]:
                 risk_positions.append(_position({"type":"equity","identifier":delivery["stock"],
                     "shares":delivery["shares"],"mark_price":delivery["mark"],
                     "mark_source":"synthetic","mark_age_seconds":0},account_id))
-        after_fill=post_fill_risk_snapshot(
-            risk_positions,marked_net_liquidation=marked,settled_cash=cash,
-            unsettled_payable=payable,margin_debt=debt,account_type=account["account_type"],
+        return post_fill_risk_snapshot(
+            risk_positions,marked_net_liquidation=marked,
+            settled_cash=cash if projected_cash is None else projected_cash,
+            unsettled_payable=payable,margin_debt=debt if projected_debt is None else projected_debt,
+            account_type=account["account_type"],
             max_gross_leverage=plan["policy"]["max_gross_leverage"],
             max_stress_loss_fraction=plan["policy"]["max_stress_loss_fraction"],
             equity_decline_fraction=plan["stress_assumptions"]["equity_decline_fraction"],
             treasury_decline_fraction=plan["stress_assumptions"]["treasury_decline_fraction"])
+
+    def risk_snapshot(event_id,leg_id,marked,valued):
+        nonlocal halted,halt_reason
+        after_fill = risk_at_execution_marks(marked, valued)
         post_fill_risk_snapshots.append({"event_id":event_id,"leg_id":leg_id,**after_fill})
         if after_fill["breaches"]:
             post_fill_breaches.extend(after_fill["breaches"])
@@ -283,7 +318,7 @@ def replay_paper_orders(
             pos=positions.get(key)
             previous=treasury_states.get(identifier)
             terms=history.terms.get(identifier)
-            opening=date.fromisoformat(ledger_payload["valuation_at"][:10])
+            opening=valuation_at.date()
             day=at.date()
             if terms is None or (pos is None and previous is None) or day<=opening:
                 raise ValueError("OMS_TREASURY_TERMS_OR_HOLDING_REQUIRED")
@@ -293,7 +328,7 @@ def replay_paper_orders(
                 if (terms.maturity.isoformat()!=pos["maturity_date"] or terms.annual_coupon_rate!=pos["coupon_rate"]
                         or any(payment.scheduled_on==opening for payment in history.payments[identifier])):
                     raise ValueError("OMS_TREASURY_TERMS_OR_OPENING_ENTITLEMENT_MISMATCH")
-                if any(fill["action"]=="BUY_TREASURY" and
+                if any(fill["action"] in {"BUY_TREASURY", "SELL_TREASURY"} and
                        next(leg["identifier"] for leg in plan["legs"] if leg["leg_id"]==fill["leg_id"])==identifier
                        and datetime.fromisoformat(fill["timestamp"]).date()!=opening for fill in fill_records.values()):
                     raise ValueError("OMS_TREASURY_POST_OPENING_PURCHASE_UNSUPPORTED")
@@ -336,6 +371,7 @@ def replay_paper_orders(
 
     for raw_event in raw_events:
         e = _map(raw_event, "event")
+        source_event = dict(e)
         event_id = _text(e.get("event_id"), "event_id")
         if event_id in seen_events:
             if e != seen_events[event_id]:
@@ -349,6 +385,8 @@ def replay_paper_orders(
         if isinstance(seq, bool) or not isinstance(seq, int) or seq <= sequence:
             raise ValueError("Unique journal sequences must be strictly increasing integers")
         timestamp = _timestamp(e.get("timestamp"), "event.timestamp")
+        if timestamp < valuation_at:
+            raise ValueError("OMS_EVENT_PRECEDES_LEDGER_VALUATION")
         if last_time is not None and timestamp < last_time:
             raise ValueError("Journal timestamps must not move backward")
         sequence, last_time = seq, timestamp
@@ -375,8 +413,81 @@ def replay_paper_orders(
         state = orders[leg_id]
         leg = next(x for x in plan["legs"] if x["leg_id"] == leg_id)
         prior_state = state["status"]
+        execution_estimate = None
 
-        if event_type == "SUBMIT":
+        if event_type == "MATCH":
+            if prior_state not in {"SUBMITTED", "ACCEPTED", "PARTIALLY_FILLED", "CANCEL_REQUESTED"}:
+                raise ValueError("EXECUTION_MATCH_REQUIRES_OPEN_ORDER")
+            if set(e) != {"event_id", "sequence", "timestamp", "type", "leg_id", "quote"}:
+                raise ValueError("EXECUTION_MATCH_EVENT_CONTRACT")
+            execution_estimate = match_execution_order(leg, state, e["quote"], timestamp)
+            if execution_estimate.get("reason") not in {"WINDOW_EXPIRED", "QUOTE_ALREADY_CONSUMED"}:
+                require_fresh_risk_snapshot(timestamp)
+                if _timestamp(e["quote"]["observed_at"], "observed_at") < valuation_at:
+                    raise ValueError("EXECUTION_RISK_SNAPSHOT_STALE_OR_FUTURE")
+                original_mark = positions["equity", leg["identifier"]]["mark_price"]
+                quote = e["quote"]
+                bound = plan["policy"]["max_limit_mark_deviation_bps"]
+                if any(abs(quote[k] / original_mark - 1) * 10000 > bound + 1e-8
+                       for k in ("bid", "ask", "last_price")):
+                    raise ValueError("EXECUTION_QUOTE_OUTSIDE_APPROVED_MARK_BAND")
+                # Value long holdings at the executable bid for risk only.
+                # Original static marks retain the replay's accounting basis.
+                execution_marks[leg["identifier"]] = quote["bid"]
+                marked, valued = marked_equity()
+                quote_risk = risk_at_execution_marks(marked, valued)
+                execution_risk_checks.append({"event_id": event_id, **quote_risk})
+                if quote_risk["breaches"]:
+                    raise ValueError("EXECUTION_QUOTE_PRE_TRADE_RISK_BLOCKED")
+                if execution_estimate["filled"]:
+                    # Independently veto the proposed child before any cash,
+                    # inventory or fill state changes. The original basket
+                    # preview used old marks and cannot substitute for this.
+                    quantity = execution_estimate["quantity"]
+                    price = execution_estimate["price"]
+                    fee = execution_estimate["fee"]
+                    buy = leg["action"] == "BUY_EQUITY"
+                    projected_positions = deepcopy(valued)
+                    position = next(p for p in projected_positions
+                                    if p["type"] == "equity" and p["identifier"] == leg["identifier"])
+                    position["shares"] += quantity if buy else -quantity
+                    if position["shares"] < 0:
+                        raise ValueError("EXECUTION_CHILD_SHORT_INVENTORY_FORBIDDEN")
+                    position["market_value"] = position["shares"] * original_mark
+                    position["gross_notional"] = abs(position["market_value"])
+                    projected_cash, projected_debt = cash, debt
+                    if buy:
+                        cost = quantity * price + fee
+                        spend_cash = min(cost, max(cash - payable, 0))
+                        projected_cash -= spend_cash
+                        borrowing = cost - spend_cash
+                        if borrowing > 1e-8 and (account["account_type"] != "margin"
+                                                or plan.get("allow_margin_borrowing") is not True):
+                            raise ValueError("EXECUTION_CHILD_FINANCING_FORBIDDEN")
+                        projected_debt += borrowing
+                    projected_nlv = marked + quantity * (original_mark - price if buy else price - original_mark) - fee
+                    child_risk = risk_at_execution_marks(projected_nlv, projected_positions,
+                                                        projected_cash=projected_cash, projected_debt=projected_debt)
+                    execution_risk_checks.append({"event_id": event_id, "phase": "PROPOSED_CHILD", **child_risk})
+                    if child_risk["breaches"]:
+                        raise ValueError("EXECUTION_CHILD_PRE_TRADE_RISK_BLOCKED")
+            if execution_estimate["filled"]:
+                event_type = "FILL"
+                e = {**e, "type": "FILL", "execution_id": "MATCH:" + event_id,
+                     **{k: execution_estimate[k] for k in ("quantity", "price", "fee")}}
+            else:
+                event_type = "MATCH_NO_FILL"
+
+        if event_type == "MATCH_NO_FILL":
+            if execution_estimate["reason"] == "WINDOW_EXPIRED":
+                state["status"] = "CANCELED"
+        elif event_type == "AMEND_REDUCE":
+            if prior_state not in {"ACCEPTED", "PARTIALLY_FILLED"}:
+                raise ValueError("EXECUTION_AMEND_REQUIRES_ACCEPTED_ORDER")
+            if set(e) != {"event_id", "sequence", "timestamp", "type", "leg_id", "change"}:
+                raise ValueError("EXECUTION_AMEND_EVENT_CONTRACT")
+            reduce_execution_order(leg, state, _map(e["change"], "change"))
+        elif event_type == "SUBMIT":
             if prior_state != "NEW":
                 raise ValueError("Only NEW paper orders can be submitted")
             state["status"] = "SUBMITTED"
@@ -403,6 +514,8 @@ def replay_paper_orders(
             halted = True
             halt_reason = "Unknown order outcome"
         elif event_type == "FILL":
+            if "execution_state" in state and execution_estimate is None:
+                raise ValueError("EXECUTION_POLICY_REQUIRES_MATCH_EVENT")
             execution_id = _text(e.get("execution_id"), "execution_id")
             if execution_id in seen_exec:
                 if e["leg_id"] != seen_exec[execution_id]["leg_id"] or any(
@@ -412,17 +525,24 @@ def replay_paper_orders(
                 # A repeated execution can be delivered with a different
                 # journal event_id; neither positions nor cash are changed.
                 duplicate_count += 1
-                seen_events[event_id] = dict(e)
+                seen_events[event_id] = source_event
                 continue
             if prior_state not in {"SUBMITTED", "ACCEPTED", "PARTIALLY_FILLED", "CANCEL_REQUESTED"}:
                 raise ValueError("Cannot apply a fill to a non-open paper order")
+            if state["action"] == "SELL_OPTION" and timestamp.date().isoformat() >= positions["option", leg["identifier"]]["expiration_date"]:
+                raise ValueError("OPTION_EXIT_EXPIRY_REQUIRES_LIFECYCLE")
+            if state["action"] == "SELL_TREASURY" and timestamp.date() != valuation_at.date():
+                raise ValueError("TREASURY_EXIT_REQUIRES_OPENING_DATE_FOR_CONSTANT_FACE_LIFECYCLE")
+            require_fresh_risk_snapshot(timestamp)
             quantity = _number(e.get("quantity"), "fill.quantity", positive=True)
             if quantity > state["requested_quantity"] - state["filled_quantity"] + 1e-8:
                 raise ValueError("Fill quantity exceeds remaining approved order")
-            if state["action"] in {"BUY_EQUITY", "SELL_EQUITY", "BUY_PUT"} and quantity != int(quantity):
+            if state["action"] in {"BUY_EQUITY", "SELL_EQUITY", "BUY_PUT", "SELL_OPTION", "SELL_TREASURY"} and quantity != int(quantity):
                 raise ValueError("Shares/contracts must fill in whole units")
             fee = _number(e.get("fee", 0), "fill.fee")
             action = state["action"]
+            if action in {"SELL_TREASURY", "SELL_OPTION"} and state["fees_paid"] + fee > leg.get("fee", 0) + 1e-8:
+                raise ValueError("EXIT_FEES_EXCEED_APPROVED_BUDGET")
             if action == "REPAY_MARGIN":
                 if "price" in e or fee != 0:
                     raise ValueError("Margin repayment fill has no price or fee")
@@ -455,16 +575,47 @@ def replay_paper_orders(
                         pos["shares"] -= quantity
                         receivable += notional - fee
                         delta = quantity * (price - mark) - fee
-                elif action == "BUY_TREASURY":
+                elif action in {"BUY_TREASURY", "SELL_TREASURY"}:
                     limit = _number(leg["dirty_price_per_100"], "dirty_price_per_100", positive=True)
-                    if price > limit + 1e-9:
+                    if action == "BUY_TREASURY" and price > limit + 1e-9:
                         raise ValueError("Treasury fill price worse than approved dirty limit")
                     pos = positions["treasury", leg["identifier"]]
                     dirty_mark = pos["clean_price_per_100"] + pos["accrued_interest_per_100"]
                     notional = quantity * price / 100.0
-                    pos["face_value"] += quantity
-                    delta = quantity * (dirty_mark - price) / 100.0 - fee
+                    if action == "SELL_TREASURY":
+                        if price + 1e-9 < limit or quantity > pos["face_value"]:
+                            raise ValueError("TREASURY_EXIT_LIMIT_OR_INVENTORY")
+                        if timestamp.date().isoformat() >= pos["maturity_date"]:
+                            raise ValueError("TREASURY_EXIT_MATURITY_REQUIRES_LIFECYCLE")
+                        collateral = pos.get("collateral", {})
+                        if (collateral.get("status") != "INELIGIBLE"
+                                or collateral.get("encumbrance_status") != "UNENCUMBERED"
+                                or collateral.get("source") != "broker"):
+                            raise ValueError("TREASURY_EXIT_COLLATERAL_RELEASE_UNVERIFIED")
+                        if fee > notional:
+                            raise ValueError("Sale fee exceeds proceeds")
+                        if abs(price / dirty_mark - 1) * 10000 > plan["policy"]["max_limit_mark_deviation_bps"] + 1e-8:
+                            raise ValueError("TREASURY_EXIT_FILL_OUTSIDE_APPROVED_MARK_BAND")
+                        pos["face_value"] -= quantity
+                        receivable += notional - fee
+                        delta = quantity * (price - dirty_mark) / 100.0 - fee
+                    else:
+                        pos["face_value"] += quantity
+                        delta = quantity * (dirty_mark - price) / 100.0 - fee
                     # The original broker collateral credit stays unchanged.
+                elif action == "SELL_OPTION":
+                    limit = _number(leg["limit_premium"], "limit_premium", positive=True)
+                    pos = positions["option", leg["identifier"]]
+                    if price + 1e-9 < limit or quantity > pos["contracts"]:
+                        raise ValueError("OPTION_EXIT_LIMIT_OR_INVENTORY")
+                    notional = quantity * pos["multiplier"] * price
+                    if fee > notional:
+                        raise ValueError("Sale fee exceeds proceeds")
+                    if abs(price / pos["mark_premium"] - 1) * 10000 > plan["policy"]["max_limit_mark_deviation_bps"] + 1e-8:
+                        raise ValueError("OPTION_EXIT_FILL_OUTSIDE_APPROVED_MARK_BAND")
+                    pos["contracts"] -= quantity
+                    receivable += notional - fee
+                    delta = quantity * pos["multiplier"] * (price - pos["mark_premium"]) - fee
                 elif action == "BUY_PUT":
                     limit = _number(leg["limit_premium"], "limit_premium", positive=True)
                     if price > limit + 1e-9:
@@ -486,7 +637,7 @@ def replay_paper_orders(
                     delta = quantity * leg["multiplier"] * (pos["mark_premium"] - price) - fee
                 else:
                     raise ValueError("Unsupported paper OMS fill action")
-                if action != "SELL_EQUITY":
+                if action not in _SALE_ACTIONS:
                     spending = notional + fee
                     free = max(cash - payable, 0.0)
                     spend_cash = min(spending, free)
@@ -513,15 +664,15 @@ def replay_paper_orders(
                 "leg_id": leg_id, "action": action,
                 "quantity": quantity, "price": e.get("price"), "fee": fee,
                 "timestamp": timestamp.isoformat(),
-                "settled": False if action == "SELL_EQUITY" else None,
-                "net_sale_receivable": notional - fee if action == "SELL_EQUITY" else None,
+                "settled": False if action in _SALE_ACTIONS else None,
+                "net_sale_receivable": notional - fee if action in _SALE_ACTIONS else None,
             }
         elif event_type == "SETTLE_SALE":
             exec_id = _text(e.get("execution_id"), "settle.execution_id")
             if exec_id not in fill_records:
                 raise ValueError("Cannot settle unknown execution")
             fill = fill_records[exec_id]
-            if fill["action"] != "SELL_EQUITY" or fill["leg_id"] != leg_id:
+            if fill["action"] not in _SALE_ACTIONS or fill["leg_id"] != leg_id:
                 raise ValueError("SETTLE_SALE must identify matching sell execution")
             if exec_id in settled_executions:
                 raise ValueError("Sale execution cannot settle twice")
@@ -543,14 +694,15 @@ def replay_paper_orders(
             raise ValueError("Paper ledger failed independent cash/debt/mark reconciliation")
         if event_type == "FILL":
             risk_snapshot(event_id,leg_id,marked,marked_positions)
-        seen_events[event_id] = dict(e)
+        seen_events[event_id] = source_event
         audit.append({
             "event_id": event_id, "sequence": seq,
             "timestamp": timestamp.isoformat(), "leg_id": leg_id,
             "type": event_type, "before_state": prior_state,
             "after_state": state["status"], "marked_net_liquidation": marked,
             "reconciliation_gap": gap,
-            "source_event": dict(e),
+            "source_event": source_event,
+            **({"execution_estimate": execution_estimate} if execution_estimate is not None else {}),
             "post_fill_risk_state": (
                 post_fill_risk_snapshots[-1]["post_fill_risk_state"]
                 if event_type == "FILL" else None
@@ -580,6 +732,7 @@ def replay_paper_orders(
         "audit_root_sha256": audit_root,
         "audit_hash_chain_self_consistent": True,
         "post_fill_risk_snapshots": post_fill_risk_snapshots,
+        **({"execution_quote_risk_checks": execution_risk_checks} if execution_risk_checks else {}),
         "post_fill_risk_breaches": sorted(set(post_fill_breaches)),
         "broker_margin_rechecked_after_fills": False,
         "duplicate_events_ignored": duplicate_count,

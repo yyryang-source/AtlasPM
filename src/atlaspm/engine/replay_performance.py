@@ -44,7 +44,17 @@ def metrics(returns, benchmark):
 def compare(payload, methods=None):
     if payload.get("mode") != "synthetic" or payload.get("synthetic_fixture") is not True:
         raise ValueError("REAL_HISTORY_NOT_APPROVED")
-    methods = sorted(METHODS) if methods is None else list(methods)
+    unavailable = {}
+    if methods is None:
+        # BL requires explicit market weights and dated views; never invent
+        # these inputs merely to populate a default comparison table.
+        eligible = set(METHODS)
+        if not isinstance(payload.get("optimizer"),dict) or "black_litterman" not in payload["optimizer"]:
+            eligible.remove("black_litterman")
+            unavailable["black_litterman"] = "BL_SPECIFICATION_REQUIRED"
+        methods = sorted(eligible)
+    else:
+        methods = list(methods)
     if not methods or len(set(methods)) != len(methods) or not set(methods)<=METHODS:
         raise ValueError("INVALID_COMPARISON_METHODS")
     if not isinstance(payload.get("optimizer"),dict):
@@ -95,6 +105,7 @@ def compare(payload, methods=None):
                 broker_order_submission_enabled=False,historical_security_identity_verified=False,
                 classification="SYNTHETIC_PRICE_ONLY_BENCHMARKS",
                 dates=[s["date"] for s in sessions[start:]],strategies=results,
+                unavailable_methods=unavailable,
                 benchmarks={k:metrics(v,daily["SPY"]) for k,v in daily.items()},
                 strategy_equity_indices=curves,benchmark_equity_indices=levels,
                 benchmark_assumption="frictionless fractional buy-and-hold from signal close; no dividends")

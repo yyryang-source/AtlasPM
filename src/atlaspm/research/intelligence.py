@@ -687,6 +687,7 @@ def local_specialist_tasks(tasks, *, as_of):
         "treasury_local":{"cusip","face_usd","opening","end","sources"},
         "fundamental_local":{"start","end","symbols","path"},
         "options_local":{"path","sha256","retrieved_at","ticker"},
+        "option_chain":{"contracts","quotes","settlements","request","rights_reviewed"},
         "sec_local":{"start","end","symbols"},
         "bond_local":{"start","end","symbols"},
         "factor_local":{"start","end","symbols","dataset"}}
@@ -737,6 +738,14 @@ def local_specialist_tasks(tasks, *, as_of):
                     raise ValueError("OPTIONS_LOCAL_SUBJECT_MISMATCH_OR_EMPTY")
                 report["numeric_eligible"]=False
                 report["signal_block_reason"]="OPTION_FLOW_NOT_CALIBRATED_RETURN_FORECAST"
+            elif route=="option_chain":
+                from atlaspm.strategies.options.option_risk import review_files
+                if args["rights_reviewed"] is not True:
+                    raise ValueError("OPTION_CHAIN_LOCAL_RESEARCH_RIGHTS_REQUIRED")
+                report=review_files(**{k:v for k,v in args.items() if k!="rights_reviewed"},as_of=cutoff)
+                report.update(numeric_eligible=False,external_ai_allowed=False,
+                    rights_status="operator_attested_not_independently_verified",
+                    signal_block_reason="OPTION_MODEL_DIAGNOSTICS_NOT_CALIBRATED_RETURN_FORECAST")
             elif route=="macro_local":
                 from atlaspm.data.provider_policy import require_enabled
                 from atlaspm.data.api_gateway import Response
@@ -876,6 +885,17 @@ def specialist_decision_receipt(task, result, *, security_id, identity, as_of, _
         if native==args["ticker"]:
             selected=[row for row in report["alerts"] if row["ticker"]==native and row["fresh"]]
         version=report["model"]
+    elif route=="option_chain":
+        category="options"
+        if _timestamp(report["as_of"])!=_timestamp(as_of) or args["rights_reviewed"] is not True:
+            raise ValueError("OPTION_CHAIN_RESEARCH_CONTEXT_MISMATCH")
+        modeled=[row for row in report["contracts"] if row["status"] in
+                 {"EUROPEAN_MODEL_DIAGNOSTIC","AMERICAN_CRR_MODEL_DIAGNOSTIC"}]
+        if identity["asset_type"] in {"stock","etf"} and native==report["underlying"]:
+            selected=modeled
+        elif identity["asset_type"]=="option":
+            selected=[row for row in modeled if row["contract_id"]==native]
+        version=report["schema"]
     elif route=="treasury_local":
         category="bond"; provider="treasury"
         if native==args["cusip"]==report["cusip"]:
@@ -995,7 +1015,7 @@ def validate_local_bindings(bindings):
         "corporate_action":{"sec_local","fundamental_local"},
         "default":{"credit_history","bond_local"},
         "credit_withdrawal":{"credit_history"},
-        "position_risk":{"technical_local","credit_history","treasury_local"},
+        "position_risk":{"technical_local","credit_history","treasury_local","option_chain"},
         "sec_disclosure":{"sec_local","fundamental_local"},
         "earnings":{"fundamental_local"},
         "earnings_forecast":{"institutional"},
@@ -1007,7 +1027,7 @@ def validate_local_bindings(bindings):
         "bond_trade":{"bond_local","treasury_local"},
         "macro_release":{"macro_local","regime_local"},
         "rate_decision":{"macro_local","regime_local","treasury_local"},
-        "options_flow":{"options_local"},
+        "options_flow":{"options_local","option_chain"},
         "index_change":{"factor_local","factor_diagnostics","artifact_decision"},
     }
     if not isinstance(bindings,list) or len(bindings)>16:

@@ -206,3 +206,77 @@ def import_sec_factors(
     return {"input_symbols": len(securities), "symbols_with_snapshots": len({symbol for _, symbol in snapshots}),
             "snapshots": len(snapshots), "excluded": dict(sorted(skipped.items())),
             "availability": "first benchmark close strictly after the SEC filing date"}
+
+
+def reported_periods(data, *, cik, as_of, tags, instant_tags, max_age_days=1200):
+    """Latest observable SEC vintage per exact period, without same-day lookahead.
+
+    CompanyFacts is not a certified historical archive. The conservative cutoff
+    uses filing dates strictly before as_of's UTC date; a later restatement never
+    replaces the original before its own filing date. No calendar frames or fy/fp
+    labels are used to infer fiscal periods.
+    """
+    from atlaspm.research.financial_events import _time
+    cutoff = _time(as_of).date()
+    if (not isinstance(cik, str) or not re.fullmatch(r"[0-9]{10}", cik)
+            or int(cik) == 0 or not isinstance(data, dict)
+            or type(data.get("cik")) not in {str, int}
+            or str(data["cik"]).zfill(10) != cik):
+        raise ValueError("SEC accounting identity mismatch")
+    if type(max_age_days) is not int or not 550 <= max_age_days <= 3650:
+        raise ValueError("SEC period history budget")
+    if not isinstance(data.get("facts"), dict):
+        raise ValueError("Invalid SEC facts container")
+    taxonomy = data["facts"].get("us-gaap", {})
+    if not isinstance(taxonomy, dict):
+        raise ValueError("Invalid SEC taxonomy")
+    result = {}
+    for tag, unit in tags.items():
+        definition = taxonomy.get(tag, {})
+        if not isinstance(definition, dict) or not isinstance(definition.get("units", {}), dict):
+            raise ValueError("Invalid SEC concept")
+        observations = definition.get("units", {}).get(unit, [])
+        if not isinstance(observations, list) or len(observations) > 20000:
+            raise ValueError("Invalid SEC fact rows")
+        periods = {}
+        ambiguous = set()
+        for row in observations:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid SEC observation")
+            if row.get("form") not in {"10-K", "10-Q", "10-K/A", "10-Q/A"}:
+                continue
+            filed, end = (date.fromisoformat(row[k]) for k in ("filed", "end"))
+            if not end <= filed < cutoff or (cutoff - end).days > max_age_days:
+                continue
+            start = date.fromisoformat(row["start"]) if row.get("start") is not None else None
+            if (tag in instant_tags) != (start is None):
+                continue
+            if start is not None and not 70 <= (end - start).days + 1 <= 380:
+                continue
+            value = row.get("val")
+            if type(value) not in {int, float} or not -1e30 <= value <= 1e30 or not isfinite(value):
+                raise ValueError("Invalid SEC fact value")
+            accession = row.get("accn")
+            if accession is not None and (not isinstance(accession, str) or not 1 <= len(accession) <= 64):
+                raise ValueError("Invalid SEC accession")
+            item = {"value": value, "unit": unit, "start": start.isoformat() if start else None,
+                    "end": end.isoformat(), "filed": filed.isoformat(), "form": row["form"],
+                    "accession": accession}
+            key = (start, end)
+            previous = periods.get(key)
+            if previous is None or item["filed"] > previous["filed"]:
+                periods[key] = item
+                ambiguous.discard(key)
+            elif item["filed"] == previous["filed"]:
+                if item["value"] != previous["value"]:
+                    ambiguous.add(key)
+                # Equal date/value duplicate observations have deterministic lineage.
+                if (item["accession"] or "") > (previous["accession"] or ""):
+                    periods[key] = item
+            if len(periods) > 512:
+                raise ValueError("SEC exact-period cardinality budget exceeded")
+        if periods:
+            if ambiguous:
+                raise ValueError("Ambiguous SEC reported fact")
+            result[tag] = sorted(periods.values(), key=lambda r: (r["end"], r["start"] or "", r["filed"]))
+    return result

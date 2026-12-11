@@ -4,6 +4,45 @@
 
 > **Status: v0.7.0 research preview.** Broker operations are scoped to read-only account capture and an explicitly approved IBKR Paper workflow for a dedicated USD cash-equity account. Historical backtests are research results. Authenticated Paper account, What-If and order-lifecycle acceptance are tracked in [TODO.md](docs/TODO.md).
 
+The `integration/final-system-release` branch and
+[PR #123](https://github.com/yyryang-source/AtlasPM/pull/123) integrate the
+workstation runtime, dated fundamental research, reviewed-data numerical
+training and existing portfolio/OMS lifecycle. This is a development candidate;
+**SOFTWARE_COMPLETE has not been established**. Synthetic validation, configured
+credentials, source certification, model approval and broker permission are
+separate states. See [release evidence and remaining scope](ATLASPM_FINAL_RELEASE_REPORT.md).
+
+## Unified workstation entry point
+
+Install Python 3.13 and the required extras in an isolated environment. On
+Windows use `.\.venv\Scripts\python.exe` and `.\.venv\Scripts\atlaspm.exe`
+in place of `.venv/bin/python` and `.venv/bin/atlaspm` below.
+
+```sh
+python -m venv .venv
+.venv/bin/python -m pip install -e ".[portfolio,calendar,lake,research-io,research-ml,research-deep,institutional-pdf]"
+.venv/bin/atlaspm system setup
+.venv/bin/atlaspm system doctor
+.venv/bin/atlaspm system offline
+.venv/bin/atlaspm system train --synthetic
+.venv/bin/atlaspm system backtest --synthetic
+.venv/bin/atlaspm system paper --synthetic
+.venv/bin/atlaspm system status
+```
+
+The unified worker runs with `atlaspm system monitor`; `system stop`,
+`takeover`, `recover` and `resume` use the same local operator controls. The
+default configuration processes the local queue only. Online adapters require
+explicit configuration and network opt-in. Installed wheels include isolated
+synthetic resources and work outside a source checkout. No example is
+substituted for missing production data.
+
+[Workstation operations](docs/WORKSTATION_RUNTIME.md) ·
+[API configuration](docs/API_CONFIGURATION.md) ·
+[Reviewed training and factor export](docs/REVIEWED_TRAINING.md) ·
+[Fundamental inputs and formulas](docs/FUNDAMENTAL_RESEARCH.md) ·
+[Quote-driven synthetic execution](docs/quant/PAPER_OMS.md)
+
 ## Start here (Windows PowerShell)
 
 ```powershell
@@ -33,7 +72,7 @@ Open the local workbench to run equity screening, compare equal-weight and Quant
 src/atlaspm/
   cli.py            # public entry point (offline research)
   commands/         # focused CLI adapters and domain dispatch
-  framework/        # 8-stage quant workflow registry (inspection only)
+  framework/        # registry, bounded workstation runtime and offline lifecycle
   data/            # stock quotes, history, universe and quality (migrated)
   research/        # AI ranking, model validation and walk-forward (migrated)
   strategies/
@@ -62,7 +101,7 @@ as compatibility aliases. See [complete source map](docs/CODE_LAYOUT.md).
 This code organization does **not** implement portfolio/hedging/options/bonds
 engines or enable live broker execution.
 
-39 unused-in-tree deprecated import paths have been retired; 59 compatibility aliases remain. **Use canonical domain imports** (for example, `atlaspm.engine.backtest` instead of `atlaspm.backtest`). The CLI is unchanged. See the [retirement inventory and migration guidance](docs/maintenance/SHIM_USAGE_STAGE3.md).
+39 unused-in-tree deprecated import paths have been retired; 59 compatibility aliases remain. **Use canonical domain imports** (for example, `atlaspm.engine.backtest` instead of `atlaspm.backtest`). The original CLI commands remain available alongside the `system` entry point. See the [retirement inventory and migration guidance](docs/maintenance/SHIM_USAGE_STAGE3.md).
 
 ## Local market database
 

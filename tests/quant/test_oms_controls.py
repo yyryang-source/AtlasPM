@@ -92,7 +92,7 @@ class OMSControlsTests(unittest.TestCase):
         for i, e in enumerate(ust_only, 1):
             e["sequence"] = i
             e["event_id"] = f"SHOCK-{i}"
-            e["timestamp"] = f"2026-11-20T21:0{i}:00Z"
+            e["timestamp"] = f"2026-11-20T21:00:0{i}Z"
         self.events["events"] = ust_only
         r = self.replay()
         self.assertEqual(r["decision"], "HALT_RISK")

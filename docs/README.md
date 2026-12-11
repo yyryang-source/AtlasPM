@@ -2,6 +2,11 @@
 
 Documentation is grouped by research domain. Actual source ownership is defined in [Code layout](CODE_LAYOUT.md):
 
+Integrated workstation: [Operations and unified commands](WORKSTATION_RUNTIME.md),
+[API configuration](API_CONFIGURATION.md), [reviewed training and export](REVIEWED_TRAINING.md),
+[dated fundamentals](FUNDAMENTAL_RESEARCH.md),
+[release evidence and explicit gaps](../ATLASPM_FINAL_RELEASE_REPORT.md).
+
 - **[Selection](selection/)** — [market data QC](selection/US_MARKET_DATA_EXPANSION.md), [V2 learning-to-rank](selection/AI_STOCK_RANKER_V2.md), [monthly candidates](selection/MONTHLY_ALPHA_SELECTION.md), [alpha research gate](selection/ALPHA_ELIGIBILITY_GATE.md), and [corporate-action corrections](selection/CORPORATE_ACTION_PRICE_RECONCILIATION.md).
 - **[Quant and risk](quant/)** — [native FusionNet](quant/ATLAS_FUSIONNET_V1.md), [RiskNet](quant/ATLAS_RISKNET_V2.md), [backtesting](quant/BACKTEST.md), [IBKR read-only](quant/IBKR_READONLY.md), and [paper OMS](quant/PAPER_OMS.md).
 

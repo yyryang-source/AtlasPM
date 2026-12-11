@@ -88,4 +88,20 @@ class ArtifactTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("torch"),"torch required")
     def test_sequence_roundtrip(self):
-        self.verify_model(["lstm","gru","transformer"],3)
+        import torch
+        from unittest.mock import patch
+        original = torch.nn.TransformerEncoder.forward
+        observed = []
+        def bounded(module, *args, **kwargs):
+            observed.append(torch.get_num_threads())
+            self.assertEqual(observed[-1], 1)
+            return original(module, *args, **kwargs)
+        previous = torch.get_num_threads()
+        try:
+            torch.set_num_threads(2)
+            with patch.object(torch.nn.TransformerEncoder, "forward", bounded):
+                self.verify_model(["lstm","gru","transformer"],3)
+            self.assertTrue(observed)
+            self.assertEqual(torch.get_num_threads(), 2)
+        finally:
+            torch.set_num_threads(previous)
