@@ -3,6 +3,7 @@ from contextlib import chdir, redirect_stdout
 import copy
 import io
 import json
+import sys
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -94,6 +95,29 @@ class AmericanRiskTests(unittest.TestCase):
         with (Path(root)/"quotes.csv").open("a") as handle:
             handle.write("A,2024-01-02T20:59Z,6.0,6.2,5,5\n")
         return OptionHistory(*(Path(root)/f for f in ("terms.csv","quotes.csv","settlement.csv")))
+
+    def test_core_without_numpy_preserves_tree_prices_greeks_and_iv(self):
+        cases = (("call", 100, 100, .5, .03, .35),
+                 ("put", 80, 100, 1, .1, .2),
+                 ("call", 100, 100, .5, -.03, .35))
+        for args in cases:
+            with self.subTest(args=args):
+                expected = risk.american(*args, steps=128)
+                expected_iv = risk.american_implied_volatility(args[0], expected["price_per_share"], *args[1:5], steps=128)
+                with patch.dict(sys.modules, {"numpy": None}):
+                    actual = risk.american(*args, steps=128)
+                    iv = risk.american_implied_volatility(args[0], actual["price_per_share"], *args[1:5], steps=128)
+                for key in ("price_per_share", "delta", "gamma", "vega_per_vol_point",
+                            "rho_per_rate_point", "theta_per_calendar_day"):
+                    self.assertAlmostEqual(actual[key], expected[key], places=9, msg=key)
+                self.assertEqual(actual["early_exercise_now_in_model"], expected["early_exercise_now_in_model"])
+                self.assertEqual(iv is None, expected_iv is None)
+                if expected_iv is not None:
+                    self.assertAlmostEqual(iv, expected_iv, places=9)
+                    self.assertAlmostEqual(iv, args[5], places=6)
+        with patch.dict(sys.modules, {"numpy": None}):
+            with self.assertRaisesRegex(ValueError, "PROBABILITY_OUTSIDE_BOUNDS"):
+                risk.american_price("put", 100, 100, 1, .5, .0001)
 
     def test_no_dividend_call_matches_independent_european_oracle(self):
         # Nonnegative rate and no dividends: early exercise adds no value.

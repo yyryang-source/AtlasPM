@@ -80,7 +80,6 @@ def _american_inputs(right, spot, strike, years, rate, volatility, steps):
 
 
 def _crr(right, spot, strike, years, rate, volatility, steps):
-    import numpy as np
     dt = years / steps
     jump = volatility * sqrt(dt)
     up, down = exp(jump), exp(-jump)
@@ -91,6 +90,24 @@ def _crr(right, spot, strike, years, rate, volatility, steps):
     sign = 1 if right == "call" else -1
     # One layer only: O(steps) memory, O(steps**2) node work. Log-space
     # construction avoids cumulative multiplication error across layers.
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        if exc.name != "numpy":
+            raise
+        # The core installation has no numerical extras. Apply the exact
+        # same bounded recurrence with Python scalars, keeping all evidence,
+        # probability, maturity and step-count restrictions unchanged.
+        values = [max(sign * (spot * exp(jump * (2 * i - steps)) - strike), 0.)
+                  for i in range(steps + 1)]
+        continuation = 0.
+        for layer in range(steps - 1, -1, -1):
+            if layer == 0:
+                continuation = discount * (probability * values[1] + (1 - probability) * values[0])
+            values = [max(discount * (probability * values[i + 1] + (1 - probability) * values[i]),
+                          sign * (spot * exp(jump * (2 * i - layer)) - strike))
+                      for i in range(layer + 1)]
+        return values[0], continuation
     stocks = spot * np.exp(jump * (2 * np.arange(steps + 1) - steps))
     values = np.maximum(sign * (stocks - strike), 0.)
     continuation = 0.
