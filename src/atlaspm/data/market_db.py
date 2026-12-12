@@ -58,6 +58,21 @@ CREATE TABLE IF NOT EXISTS import_log (
  id INTEGER PRIMARY KEY, dataset TEXT NOT NULL, input_file TEXT NOT NULL,
  rows_processed INTEGER NOT NULL, rows_skipped INTEGER NOT NULL,
  imported_utc TEXT NOT NULL, source TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS microstructure_streams (
+ stream_id TEXT PRIMARY KEY, scope_json TEXT NOT NULL, state_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS microstructure_deliveries (
+ delivery_id TEXT PRIMARY KEY, input_sha256 TEXT NOT NULL, manifest_json TEXT NOT NULL,
+ imported_at_us INTEGER NOT NULL, rights_status TEXT NOT NULL, rights_reference_sha256 TEXT,
+ rows_processed INTEGER NOT NULL, rows_inserted INTEGER NOT NULL, duplicates INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS microstructure_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, stream_id TEXT NOT NULL REFERENCES microstructure_streams(stream_id),
+ sequence INTEGER NOT NULL CHECK(sequence >= 0), event_at_us INTEGER, received_at_us INTEGER NOT NULL,
+ stored_at_us INTEGER NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+ event_sha256 TEXT NOT NULL, delivery_id TEXT NOT NULL REFERENCES microstructure_deliveries(delivery_id),
+ quality_json TEXT NOT NULL, book_valid INTEGER NOT NULL CHECK(book_valid IN (0,1)), source TEXT NOT NULL,
+ UNIQUE(stream_id,sequence));
+CREATE INDEX IF NOT EXISTS ix_microstructure_cursor ON microstructure_events(stream_id,id);
+CREATE INDEX IF NOT EXISTS ix_microstructure_snapshots ON microstructure_events(stream_id,kind,id);
 """
 SQL = {
  'stocks': """INSERT INTO equity_daily VALUES (?,?,?,?) ON CONFLICT(symbol,trade_date) DO UPDATE SET
@@ -266,6 +281,20 @@ def register_parser(sub):
     actions.add_parser('init')
     actions.add_parser('status')
     actions.add_parser('infrastructure-status',help='Read-only data adapter and schema inventory')
+    m = actions.add_parser('microstructure-import', help='Retain authorized bounded tick/depth file delivery')
+    m.add_argument('--file', type=Path, required=True)
+    m.add_argument('--manifest', type=Path, required=True)
+    m.add_argument('--max-rows', type=int, default=10000)
+    m.add_argument('--max-bytes', type=int, default=8*1024**2)
+    m.add_argument('--max-stored-rows', type=int, default=250000)
+    m.add_argument('--max-database-bytes', type=int, default=512*1024**2)
+    m = actions.add_parser('microstructure-query', help='Read incremental retained trades or depth with lineage')
+    m.add_argument('--dataset', choices=('trade_ticks', 'depth_events'), required=True)
+    m.add_argument('--stream-id', required=True)
+    m.add_argument('--as-of', required=True)
+    m.add_argument('--after-id', type=int, default=0)
+    m.add_argument('--limit', type=int, default=1000)
+    m.add_argument('--without-book', action='store_true')
     q=actions.add_parser('reference-lookup',help='Current stored reference terms by exact identifier')
     q.add_argument('--dataset',choices=('option_contracts','bond_terms'),required=True)
     q.add_argument('--identifier',action='append',required=True)
@@ -492,6 +521,16 @@ def register_parser(sub):
             q.add_argument('--as-of',default=None)
 
 def run(args):
+    if args.db_action == 'microstructure-import':
+        from atlaspm.data.microstructure import ingest
+        return ingest(args.file, args.manifest, database=args.db, max_rows=args.max_rows,
+                      max_bytes=args.max_bytes, max_stored_rows=args.max_stored_rows,
+                      max_database_bytes=args.max_database_bytes)
+    if args.db_action == 'microstructure-query':
+        from atlaspm.data.unified import read_microstructure
+        return read_microstructure(args.dataset, stream_id=args.stream_id, as_of=args.as_of,
+                                   after_id=args.after_id, limit=args.limit, database=args.db,
+                                   include_book=not args.without_book)
     if args.db_action == 'infrastructure-status':
         from atlaspm.data.infrastructure import inspect
         return inspect(database=args.db)

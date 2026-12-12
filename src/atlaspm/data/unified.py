@@ -57,6 +57,10 @@ def _option(timeframe):
 
 
 CATALOG = MappingProxyType({
+    **{name: Dataset("sqlite_delivery", "microstructure_events", ("stream_id", "id"),
+                     ("sequence", "event_at_us", "received_at_us", "stored_at_us", "kind",
+                      "event_sha256", "delivery_id", "quality_json", "book_valid"))
+       for name in ("trade_ticks", "depth_events")},
     "equity_daily": Dataset("sqlite", "equity_daily", ("symbol", "trade_date"),
                             ("adjusted_close",)),
     "equity_1m": Dataset("parquet", "hf_raw", ("symbol", "trade_date_et", "timestamp_ms"),
@@ -490,6 +494,8 @@ def iter_batches(dataset: str, *, start: str, end: str, columns=(), symbols=(),
     if dataset not in CATALOG:
         raise DataUnavailable(f"No connected adapter: {dataset}")
     spec = CATALOG[dataset]
+    if spec.store == "sqlite_delivery":
+        raise DataUnavailable("Use read_microstructure with an exact stream and receipt cutoff")
     first, last = _day(start), _day(end)
     if last < first or (last - first).days > 366:
         raise ValueError("Use an inclusive range of at most 367 days")
@@ -548,6 +554,20 @@ def iter_batches(dataset: str, *, start: str, end: str, columns=(), symbols=(),
                                     version=version)
                 if _version(path) != version:
                     raise DataQualityError("Partition changed during scan; discard query results")
+
+
+def read_microstructure(dataset, *, stream_id, as_of, after_id=0, limit=1000,
+                        database=DB_PATH, include_book=True, purpose="exploratory"):
+    """Unified exact-stream access to operator-delivered trades/depth.
+
+    Cursor pages retain file lineage and do not certify source completeness,
+    historic point-in-time availability, identity or executable market prices.
+    """
+    if purpose != "exploratory":
+        raise AdmissionDenied("Microstructure deliveries have no formal dataset admission")
+    from atlaspm.data.microstructure import read_incremental
+    return read_incremental(dataset, stream_id=stream_id, as_of=as_of, after_id=after_id,
+                            limit=limit, database=database, include_book=include_book)
 
 
 # Current stored terms are not a dated membership history. Use a separate
