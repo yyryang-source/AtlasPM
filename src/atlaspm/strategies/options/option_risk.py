@@ -98,25 +98,29 @@ def _crr(right, spot, strike, years, rate, volatility, steps):
         # The core installation has no numerical extras. Apply the exact
         # same bounded recurrence with Python scalars, keeping all evidence,
         # probability, maturity and step-count restrictions unchanged.
-        values = [max(sign * (spot * exp(jump * (2 * i - steps)) - strike), 0.)
-                  for i in range(steps + 1)]
+        # A recombining lattice has only 2*N+1 distinct stock prices.
+        # At layer k the log-price offsets are -k, -k+2, ..., k.
+        exercise = [sign * (spot * exp(jump * offset) - strike)
+                    for offset in range(-steps, steps + 1)]
+        values = [max(payoff, 0.) for payoff in exercise[::2]]
         continuation = 0.
         for layer in range(steps - 1, -1, -1):
             if layer == 0:
                 continuation = discount * (probability * values[1] + (1 - probability) * values[0])
+            first = steps - layer
             values = [max(discount * (probability * values[i + 1] + (1 - probability) * values[i]),
-                          sign * (spot * exp(jump * (2 * i - layer)) - strike))
-                      for i in range(layer + 1)]
+                          exercise[first + 2 * i]) for i in range(layer + 1)]
         return values[0], continuation
-    stocks = spot * np.exp(jump * (2 * np.arange(steps + 1) - steps))
-    values = np.maximum(sign * (stocks - strike), 0.)
+    offsets = np.arange(-steps, steps + 1)
+    exercise = sign * (spot * np.exp(jump * offsets) - strike)
+    values = np.maximum(exercise[::2], 0.)
     continuation = 0.
     for layer in range(steps - 1, -1, -1):
         values = discount * (probability * values[1:] + (1 - probability) * values[:-1])
         if layer == 0:
             continuation = float(values[0])
-        stocks = spot * np.exp(jump * (2 * np.arange(layer + 1) - layer))
-        values = np.maximum(values, sign * (stocks - strike))
+        intrinsic = exercise[steps - layer:steps + layer + 1:2]
+        np.maximum(values, intrinsic, out=values)
     return float(values[0]), continuation
 
 
