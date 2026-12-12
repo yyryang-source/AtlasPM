@@ -247,7 +247,8 @@ def _fingerprint(path, max_bytes):
     return digest.hexdigest(), size
 
 
-def _records(path, fmt, max_rows, max_bytes):
+def _records(path, fmt, max_rows, max_bytes, expected_sha256):
+    parsed_digest = sha256()
     count = total = 0
     with path.open("rb") as handle:
         header = None
@@ -255,6 +256,7 @@ def _records(path, fmt, max_rows, max_bytes):
             total += len(line)
             if len(line) > MAX_LINE_BYTES or total > max_bytes:
                 raise ValueError("MICROSTRUCTURE_LINE_OR_BYTE_BUDGET")
+            parsed_digest.update(line)
             text = line.decode("utf-8")
             if fmt == "csv":
                 row = next(csv.reader(io.StringIO(text), strict=True))
@@ -277,6 +279,8 @@ def _records(path, fmt, max_rows, max_bytes):
             if count > max_rows:
                 raise ValueError("MICROSTRUCTURE_INPUT_ROW_BUDGET")
             yield raw
+    if parsed_digest.hexdigest() != expected_sha256:
+        raise ValueError("MICROSTRUCTURE_INPUT_CHANGED_DURING_IMPORT")
     if count == 0:
         raise ValueError("MICROSTRUCTURE_EMPTY_DELIVERY")
 
@@ -333,7 +337,7 @@ def ingest(filename, manifest_path, *, database=DB_PATH, max_rows=10000,
                         (delivery, before, _json(spec), imported, rights, rights_hash))
             retained = con.execute("SELECT COUNT(*) FROM microstructure_events").fetchone()[0]
             processed = inserted = duplicates = 0
-            for raw in _records(source, spec["format"], max_rows, max_bytes):
+            for raw in _records(source, spec["format"], max_rows, max_bytes, before):
                 event = normalize(raw, scope)
                 received = time_us(event["received_at"])
                 if received > imported:
@@ -357,8 +361,6 @@ def ingest(filename, manifest_path, *, database=DB_PATH, max_rows=10000,
                              received, imported, event["kind"], _json(event), event_hash, delivery,
                              _json(quality), int(state["book_valid"]), scope["provider"]))
                 inserted += 1
-            if _fingerprint(source, max_bytes) != (before, size):
-                raise ValueError("MICROSTRUCTURE_INPUT_CHANGED_DURING_IMPORT")
             con.execute("UPDATE microstructure_streams SET state_json=? WHERE stream_id=?", (_json(state), scope["stream_id"]))
             con.execute("UPDATE microstructure_deliveries SET rows_processed=?,rows_inserted=?,duplicates=? WHERE delivery_id=?",
                         (processed, inserted, duplicates, delivery))

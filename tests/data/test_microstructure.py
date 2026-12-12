@@ -208,16 +208,31 @@ class MicrostructureTests(unittest.TestCase):
 
     def test_changed_file_and_wrong_hash_roll_back(self):
         files = self.files([self.event(1)])
-        original = m._fingerprint
-        calls = []
-        def changed(*args):
-            calls.append(1)
-            result = original(*args)
-            return result if len(calls) == 1 else ("0"*64, result[1])
-        with patch.object(m, "_fingerprint", side_effect=changed):
+        # The manifest and both before/after reads would see the original.
+        # Simulate a producer briefly presenting different, valid rows to the
+        # parser. Those rows must never be published under the original hash.
+        original_bytes = files[0].read_bytes()
+        alternate = original_bytes.replace(b'"size": 10', b'"size": 77')
+        self.assertNotEqual(alternate, original_bytes)
+        open_file = Path.open
+        capture_path = files[0].resolve()
+        reads = 0
+
+        def capture_version(path, *args, **kwargs):
+            nonlocal reads
+            if path.resolve() == capture_path and args == ("rb",):
+                reads += 1
+                if reads == 2:
+                    return io.BytesIO(alternate)
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", capture_version):
             with self.assertRaisesRegex(ValueError, "CHANGED_DURING_IMPORT"):
                 m.ingest(*files)
-        self.assertEqual(self.count(), 0)
+        with closing(market_db.connect(market_db.DB_PATH)) as con:
+            for table in ("microstructure_events", "microstructure_deliveries", "microstructure_streams"):
+                self.assertEqual(con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+        self.assertEqual(files[0].read_bytes(), original_bytes)
         files[0].write_text("{}\n")
         with self.assertRaisesRegex(ValueError, "HASH_MISMATCH"):
             m.ingest(*files)

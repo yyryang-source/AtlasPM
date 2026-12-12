@@ -131,7 +131,7 @@ the database keeps only a hash of the nonsecret reference. Queries require the
 same current rights reference and retention attestation. External AI, formal
 training/backtest admission and all order permissions remain false.
 
-The input hash is checked before and after streaming. A single `BEGIN IMMEDIATE`
+The importer verifies the manifest hash before opening a write transaction. It then hashes the exact CSV or JSONL bytes it parses, including headers and line endings, and compares the result before commit. A single `BEGIN IMMEDIATE`
 transaction inserts the delivery, events and final stream state. Hash changes,
 malformed rows, sequence conflicts, row/storage limits or interruption roll back
 the entire delivery; existing market data is not pruned. New processes resume
