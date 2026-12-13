@@ -185,6 +185,14 @@ def run_once(*, universe, model, path=PATH, queue_path=event_queue.PATH, inferen
                         and (_time(now) - evaluated).total_seconds() < recheck_seconds):
                     if paused():
                         return _report("PAUSED")
+                    # Cache hits need the same final evidence/expiry gate as
+                    # fresh inference: a capture can change after the initial
+                    # context snapshot while the cached decision is loaded.
+                    finished = datetime.now(UTC)
+                    current = context(snapshot["evidence"], as_of=finished.isoformat(), universe=universe)
+                    active_ids = {row["evidence_id"] for row in current["evidence"]}
+                    active = [item for item in active if _time(item["expires_at"]) > finished
+                              and set(item["evidence_ids"]) <= active_ids]
                     return _report("UNCHANGED" if active else "NO_TRADE", active)
             if paused():
                 return _report("PAUSED")

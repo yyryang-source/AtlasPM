@@ -197,6 +197,48 @@ class LiquiditySubmissionTests(unittest.TestCase):
         with closing(alpha_inbox.connect(alpha_inbox.PATH)) as con:
             self.assertEqual(json.loads(con.execute("SELECT body FROM decisions").fetchone()[0])["opportunities"], [])
 
+    def cached_candidate(self):
+        self.submit()
+        def inference(rows, *, as_of, universe, **_):
+            snapshot = context(rows, as_of=as_of, universe=universe)
+            candidates = validate_output({"opportunities": [{"symbol": "AAA", "action": "LONG",
+                "evidence_ids": [rows[0]["evidence_id"]], "reason": "TEST ONLY", "valid_seconds": 30}]}, snapshot)
+            return {**FLAGS, "status": "CANDIDATES", "opportunities": candidates}
+        result = alpha_inbox.run_once(universe=["AAA"], model="test-only-model", inference=inference)
+        self.assertEqual(result["status"], "CANDIDATES")
+        return result
+
+    def test_disconnect_after_initial_context_cannot_escape_through_cache_hit(self):
+        self.cached_candidate()
+        changed = []
+        def interleaved_context(rows, **kwargs):
+            snapshot = context(rows, **kwargs)
+            if rows and not changed:
+                changed.append(True)
+                self.capture([self.event(2, "disconnect", {"reason": "TEST_CONCURRENT_DISCONNECT"})])
+            return snapshot
+        with patch.object(alpha_inbox, "context", side_effect=interleaved_context):
+            result = alpha_inbox.run_once(universe=["AAA"], model="test-only-model",
+                inference=lambda *a, **kw: self.fail("Cache hit should not start new inference"))
+        self.assertEqual(changed, [True])
+        self.assertEqual(result["status"], "NO_TRADE")
+        self.assertEqual(result["opportunities"], [])
+        with closing(alpha_inbox.connect(alpha_inbox.PATH)) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 1)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM worker_claims").fetchone()[0], 0)
+
+    def test_candidate_expiring_after_cache_lookup_is_not_returned(self):
+        candidate = self.cached_candidate()["opportunities"][0]
+        started = datetime.now(UTC)
+        finished = datetime.fromisoformat(candidate["expires_at"])+timedelta(microseconds=1)
+        with patch.object(alpha_inbox, "datetime") as worker_clock, patch("atlaspm.research.unified_alpha_ai.datetime") as context_clock:
+            worker_clock.now.side_effect = [started, finished]
+            context_clock.now.return_value = finished
+            result = alpha_inbox.run_once(universe=["AAA"], model="test-only-model",
+                inference=lambda *a, **kw: self.fail("Cache hit should not start new inference"))
+        self.assertEqual(result["status"], "NO_TRADE")
+        self.assertEqual(result["opportunities"], [])
+
     def test_expired_observation_cannot_be_revived_by_historical_context(self):
         self.submit()
         rows = self.stored()
