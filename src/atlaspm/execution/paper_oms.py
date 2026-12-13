@@ -14,6 +14,7 @@ from datetime import datetime
 
 from typing import Any, Mapping
 
+from atlaspm.execution.equity_entry import validate_entry, entry_portfolio_risk
 from atlaspm.execution.institutional_batch import propose_multi_asset_batch
 from atlaspm.execution.institutional_ledger import build_institutional_ledger, _position, _timestamp
 from atlaspm.execution.oms_controls import chain_audit_events, post_fill_risk_snapshot, verify_audit_chain
@@ -125,6 +126,13 @@ def replay_paper_orders(
     debt = float(account["margin_debt"])
     financing_accrual = float(account["accrued_financing_interest"])
     valuation_at = _timestamp(ledger_payload["valuation_at"], "valuation_at")
+    # Templates carry executable fixture identity and evidence, never inventory.
+    entry_templates = {
+        ("equity", leg["identifier"]): validate_entry(
+            leg["new_position"], identifier=leg["identifier"], as_of=valuation_at,
+            max_age_seconds=min(plan["policy"]["max_data_age_seconds"], ledger_payload["max_mark_age_seconds"]))
+        for leg in plan["legs"] if "new_position" in leg
+    }
     execution_marks = {}
     execution_risk_checks = []
     expected_equity_change = 0.0
@@ -171,6 +179,7 @@ def replay_paper_orders(
                      plan["market"]["oldest_quote_age_seconds"],
                      (valuation_at - _timestamp(raw_account["snapshot_at"], "snapshot_at")).total_seconds(),
                      *(p.get("mark_age_seconds", 0) for p in raw_account["positions"]),
+                     *(p["mark_age_seconds"] for p in entry_templates.values()),
                      *(leg["quote_age_seconds"] for leg in plan["legs"] if leg["action"] == "BUY_PUT"))
         if (elapsed < 0 or elapsed + oldest > plan["policy"]["max_data_age_seconds"]
                 or elapsed + oldest > ledger_payload["max_mark_age_seconds"]):
@@ -184,13 +193,18 @@ def replay_paper_orders(
             _position(raw, account_id) for raw in positions.values()
             if raw[{"equity": "shares", "treasury": "face_value", "option": "contracts"}[raw["type"]]] != 0
         ]
+        for position in valued:
+            entry = entry_templates.get((position["type"], position["identifier"]))
+            if entry is not None:
+                position.update(security_id=entry["security_id"], sector=entry["sector"],
+                                entry_contract=deepcopy(entry["entry_contract"]))
         marked = (
             sum(p["market_value"] for p in valued) + cash + receivable
             - payable - debt - financing_accrual + pending_stock_value()
         )
         return marked, valued
 
-    def risk_at_execution_marks(marked, valued, *, projected_cash=None, projected_debt=None):
+    def risk_at_execution_marks(marked, valued, *, projected_cash=None, projected_debt=None, new_entry=False):
         risk_positions = []
         for pos in valued:
             current = dict(pos)
@@ -204,7 +218,7 @@ def replay_paper_orders(
                 risk_positions.append(_position({"type":"equity","identifier":delivery["stock"],
                     "shares":delivery["shares"],"mark_price":delivery["mark"],
                     "mark_source":"synthetic","mark_age_seconds":0},account_id))
-        return post_fill_risk_snapshot(
+        snapshot = post_fill_risk_snapshot(
             risk_positions,marked_net_liquidation=marked,
             settled_cash=cash if projected_cash is None else projected_cash,
             unsettled_payable=payable,margin_debt=debt if projected_debt is None else projected_debt,
@@ -213,6 +227,55 @@ def replay_paper_orders(
             max_stress_loss_fraction=plan["policy"]["max_stress_loss_fraction"],
             equity_decline_fraction=plan["stress_assumptions"]["equity_decline_fraction"],
             treasury_decline_fraction=plan["stress_assumptions"]["treasury_decline_fraction"])
+        if new_entry:
+            portfolio = entry_portfolio_risk(plan["entry_portfolio_limits"], risk_positions,
+                net_liquidation=marked, cash=cash if projected_cash is None else projected_cash, payable=payable)
+            snapshot["entry_portfolio_risk"] = portfolio
+            snapshot["breaches"].extend(portfolio["breaches"])
+            if snapshot["breaches"]:
+                snapshot["post_fill_risk_state"] = "HALT_RISK"
+        return snapshot
+
+    def equity_source(identifier):
+        key = ("equity", identifier)
+        return positions[key] if key in positions else entry_templates[key]
+
+    def check_equity_child(leg, quantity, price, fee, event_id):
+        """Project actual costs and risk before creating inventory or spending cash."""
+        original_mark = equity_source(leg["identifier"])["mark_price"]
+        marked, valued = marked_equity()
+        buy = leg["action"] == "BUY_EQUITY"
+        projected_positions = deepcopy(valued)
+        position = next((p for p in projected_positions
+                         if p["type"] == "equity" and p["identifier"] == leg["identifier"]), None)
+        if position is None:
+            if not buy or ("equity", leg["identifier"]) not in entry_templates:
+                raise ValueError("EXECUTION_CHILD_SHORT_INVENTORY_FORBIDDEN")
+            position = _position({**entry_templates["equity", leg["identifier"]], "shares": quantity}, account_id)
+            projected_positions.append(position)
+        else:
+            position["shares"] += quantity if buy else -quantity
+            if position["shares"] < 0:
+                raise ValueError("EXECUTION_CHILD_SHORT_INVENTORY_FORBIDDEN")
+            position["market_value"] = position["shares"] * original_mark
+            position["gross_notional"] = abs(position["market_value"])
+        projected_cash, projected_debt = cash, debt
+        if buy:
+            cost = quantity * price + fee
+            spend_cash = min(cost, max(cash - payable, 0))
+            projected_cash -= spend_cash
+            borrowing = cost - spend_cash
+            if borrowing > 1e-8 and (account["account_type"] != "margin"
+                                    or plan.get("allow_margin_borrowing") is not True):
+                raise ValueError("EXECUTION_CHILD_FINANCING_FORBIDDEN")
+            projected_debt += borrowing
+        projected_nlv = marked + quantity * (original_mark - price if buy else price - original_mark) - fee
+        child_risk = risk_at_execution_marks(projected_nlv, projected_positions,
+                                            projected_cash=projected_cash, projected_debt=projected_debt,
+                                            new_entry=buy and "entry_portfolio_limits" in plan)
+        execution_risk_checks.append({"event_id": event_id, "phase": "PROPOSED_CHILD", **child_risk})
+        if child_risk["breaches"]:
+            raise ValueError("EXECUTION_CHILD_PRE_TRADE_RISK_BLOCKED:" + ",".join(child_risk["breaches"]))
 
     def risk_snapshot(event_id,leg_id,marked,valued):
         nonlocal halted,halt_reason
@@ -425,7 +488,7 @@ def replay_paper_orders(
                 require_fresh_risk_snapshot(timestamp)
                 if _timestamp(e["quote"]["observed_at"], "observed_at") < valuation_at:
                     raise ValueError("EXECUTION_RISK_SNAPSHOT_STALE_OR_FUTURE")
-                original_mark = positions["equity", leg["identifier"]]["mark_price"]
+                original_mark = equity_source(leg["identifier"])["mark_price"]
                 quote = e["quote"]
                 bound = plan["policy"]["max_limit_mark_deviation_bps"]
                 if any(abs(quote[k] / original_mark - 1) * 10000 > bound + 1e-8
@@ -446,31 +509,7 @@ def replay_paper_orders(
                     quantity = execution_estimate["quantity"]
                     price = execution_estimate["price"]
                     fee = execution_estimate["fee"]
-                    buy = leg["action"] == "BUY_EQUITY"
-                    projected_positions = deepcopy(valued)
-                    position = next(p for p in projected_positions
-                                    if p["type"] == "equity" and p["identifier"] == leg["identifier"])
-                    position["shares"] += quantity if buy else -quantity
-                    if position["shares"] < 0:
-                        raise ValueError("EXECUTION_CHILD_SHORT_INVENTORY_FORBIDDEN")
-                    position["market_value"] = position["shares"] * original_mark
-                    position["gross_notional"] = abs(position["market_value"])
-                    projected_cash, projected_debt = cash, debt
-                    if buy:
-                        cost = quantity * price + fee
-                        spend_cash = min(cost, max(cash - payable, 0))
-                        projected_cash -= spend_cash
-                        borrowing = cost - spend_cash
-                        if borrowing > 1e-8 and (account["account_type"] != "margin"
-                                                or plan.get("allow_margin_borrowing") is not True):
-                            raise ValueError("EXECUTION_CHILD_FINANCING_FORBIDDEN")
-                        projected_debt += borrowing
-                    projected_nlv = marked + quantity * (original_mark - price if buy else price - original_mark) - fee
-                    child_risk = risk_at_execution_marks(projected_nlv, projected_positions,
-                                                        projected_cash=projected_cash, projected_debt=projected_debt)
-                    execution_risk_checks.append({"event_id": event_id, "phase": "PROPOSED_CHILD", **child_risk})
-                    if child_risk["breaches"]:
-                        raise ValueError("EXECUTION_CHILD_PRE_TRADE_RISK_BLOCKED")
+                    check_equity_child(leg, quantity, price, fee, event_id)
             if execution_estimate["filled"]:
                 event_type = "FILL"
                 e = {**e, "type": "FILL", "execution_id": "MATCH:" + event_id,
@@ -557,13 +596,23 @@ def replay_paper_orders(
                 price = _number(e.get("price"), "fill.price", positive=True)
                 if action in {"BUY_EQUITY", "SELL_EQUITY"}:
                     limit = _number(leg["limit_price"], "limit_price", positive=True)
-                    mark = _number(positions["equity", leg["identifier"]]["mark_price"], "mark", positive=True)
+                    mark = _number(equity_source(leg["identifier"])["mark_price"], "mark", positive=True)
                     if action == "BUY_EQUITY" and price > limit + 1e-9:
                         raise ValueError("Buy fill price worse than approved limit")
                     if action == "SELL_EQUITY" and price + 1e-9 < limit:
                         raise ValueError("Sell fill price worse than approved limit")
                     notional = quantity * price
-                    pos = positions["equity", leg["identifier"]]
+                    key = ("equity", leg["identifier"])
+                    if action == "BUY_EQUITY" and "entry_portfolio_limits" in plan:
+                        if state["fees_paid"] + fee > leg.get("fee", 0) + 1e-8:
+                            raise ValueError("NEW_EQUITY_FEES_EXCEED_APPROVED_BUDGET")
+                        if abs(price / mark - 1) * 10000 > plan["policy"]["max_limit_mark_deviation_bps"] + 1e-8:
+                            raise ValueError("NEW_EQUITY_FILL_OUTSIDE_APPROVED_MARK_BAND")
+                        if execution_estimate is None:
+                            check_equity_child(leg, quantity, price, fee, event_id)
+                    if key in entry_templates and key not in positions:
+                        positions[key] = deepcopy(entry_templates[key])
+                    pos = positions[key]
                     if action == "BUY_EQUITY":
                         pos["shares"] += quantity
                         delta = quantity * (mark - price) - fee
@@ -667,6 +716,10 @@ def replay_paper_orders(
                 "settled": False if action in _SALE_ACTIONS else None,
                 "net_sale_receivable": notional - fee if action in _SALE_ACTIONS else None,
             }
+            if ("equity", leg.get("identifier")) in entry_templates:
+                entry = entry_templates["equity", leg["identifier"]]
+                fill_records[execution_id].update(security_id=entry["security_id"],
+                                                  entry_evidence_sha256=entry["entry_contract"]["evidence_sha256"])
         elif event_type == "SETTLE_SALE":
             exec_id = _text(e.get("execution_id"), "settle.execution_id")
             if exec_id not in fill_records:

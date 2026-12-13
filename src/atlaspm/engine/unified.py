@@ -6,6 +6,7 @@ never verified IBKR or production data. No market database is read or written.
 """
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import timedelta
 import logging
 from math import ceil, floor, sqrt
@@ -13,7 +14,8 @@ from typing import Any, Mapping
 
 from atlaspm.engine.allocation import optimize_target
 from atlaspm.engine.analytics import build_analytics
-from atlaspm.engine.contracts import Account, Candidate, finite, object_map, timestamp, validate_candidates
+from atlaspm.engine.contracts import Account, Candidate, Holding, finite, object_map, timestamp, validate_candidates
+from atlaspm.execution.equity_entry import validate_entry
 from atlaspm.execution.institutional_batch import propose_multi_asset_batch
 from atlaspm.execution.institutional_ledger import build_institutional_ledger
 from atlaspm.execution.paper_oms import replay_paper_orders
@@ -223,7 +225,7 @@ def _risk_gate(candidates: list[Candidate], account: Account,
 
 def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, Any],
                         constraints: Mapping[str, Any], paper: Mapping[str, Any],
-                        shock: float) -> tuple[dict[str, Any], dict[str, Any],
+                        shock: float, new_positions: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any],
                                                  dict[str, Any], dict[str, Any]]:
     equity = account.net_liquidation
     fee = finite(paper.get("fee_per_order", 1.), "fee_per_order", minimum=0)
@@ -234,11 +236,15 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
         raise ValueError("UNSUPPORTED_SLIPPAGE_OR_FILL_FRACTION")
     minimum = finite(constraints.get("min_trade_notional", 100.), "min_trade_notional", minimum=0)
     holdings = {h.symbol: h for h in account.holdings}
+    new_positions = new_positions or {}
+    for symbol, contract in new_positions.items():
+        entry = validate_entry(contract, identifier=symbol, as_of=as_of, max_age_seconds=120)
+        holdings[symbol] = Holding(symbol, 0, entry["mark_price"], entry["sector"])
     if set(allocation["symbols"]) - set(holdings):
         raise ValueError("OMS_UNHELD_EQUITY_UNSUPPORTED")
     max_ticket = finite(constraints.get("max_single_order_fraction", 1.), "max_single_order_fraction", minimum=0)
     legs: list[dict[str, Any]] = []
-    after = {h.symbol:h.shares for h in account.holdings}
+    after = {s:h.shares for s,h in holdings.items()}
     buy_cost = 0.
     nlv_delta = 0.
     expected_sale_receivable = 0.
@@ -261,6 +267,8 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
             raise ValueError(f"MAX_SINGLE_ORDER_FRACTION:{symbol}")
         leg = {"leg_id": f"SIM-{len(legs)+1}-{symbol}-{side}", "action": side,
                "identifier": symbol, "shares": units, "limit_price": price, "fee": fee}
+        if symbol in new_positions:
+            leg["new_position"] = new_positions[symbol]
         legs.append(leg)
         after[symbol] += quantity
         nlv_delta += units*(h.price-price if quantity>0 else price-h.price)-fee
@@ -268,6 +276,9 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
             buy_cost += notional+fee
         else:
             expected_sale_receivable += notional-fee
+    # Reduce marked exposure before additions. Receivables remain unspendable;
+    # this ordering changes risk prefixes, never the independent cash budget.
+    legs.sort(key=lambda leg: leg["action"] != "SELL_EQUITY")
     if len(legs) > 20:
         raise ValueError("BATCH_MAX_20_LEGS")
     if not legs:
@@ -298,7 +309,7 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
     if actual_turnover > finite(constraints.get("max_turnover",2.), "max_turnover")+1e-6:
         raise ValueError("POST_ROUNDING_TURNOVER")
     tick = as_of.isoformat()
-    ledger = {"valuation_at":tick, "max_mark_age_seconds":120,
+    ledger = {"mode":"synthetic", "synthetic_fixture":True, "valuation_at":tick, "max_mark_age_seconds":120,
               "reconciliation_tolerance":.01,
               "accounts":[{"account_id":account.account_id,
                            "account_type":account.kind,"currency":"USD",
@@ -308,14 +319,14 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
                            "accrued_financing_interest":account.accrued_interest,
                            "broker_reported_net_liquidation":equity,
                            "positions":[{"type":"equity","identifier":h.symbol,
-                                         "shares":h.shares,"mark_price":h.price,
+                                         "shares":h.shares,"mark_price":h.price,"sector":h.sector,
                                          "mark_source":"synthetic",
                                          "mark_age_seconds":0} for h in account.holdings]}]}
     gross = after_equity_mv/after_nlv
     risk_stress = after_equity_mv*shock/after_nlv
     policy = {
-        "max_data_age_seconds":120, "max_gross_leverage": max(1.,min(4.,float(
-            constraints.get("max_gross_exposure",1.)))),
+        "max_data_age_seconds":120, "max_gross_leverage": float(
+            constraints.get("max_gross_exposure",1.)),
         "max_stress_loss_fraction":float(constraints.get("max_stress_loss_fraction",.5)),
         "min_excess_liquidity_fraction":0., "max_single_order_fraction":max_ticket,
         "max_option_premium_fraction":0., "watch_drawdown_fraction":.1,
@@ -325,7 +336,7 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
     # Synthetic preview is intentionally generated only for an explicitly
     # synthetic test fixture. It must never be characterized as broker-verified.
     batch_id = "SYN-UNIFIED-" + account.account_id
-    plan = {"batch_id":batch_id,"account_id":account.account_id,
+    plan = {"mode":"synthetic", "synthetic_fixture":True, "batch_id":batch_id,"account_id":account.account_id,
             "allow_margin_borrowing":False,"legs":legs,"policy":policy,
             "broker_snapshot":{"account_id":account.account_id,"net_liquidation":equity,
                                "margin_debt":account.debt,
@@ -343,6 +354,13 @@ def _build_paper_inputs(account: Account, as_of: Any, allocation: Mapping[str, A
                               "excess_liquidity_after":after_nlv,
                               "margin_debt_after":account.debt,
                               "net_liquidation_after":after_nlv}}
+    if any("new_position" in leg for leg in legs):
+        sector_map = {h.symbol:h.sector for h in account.holdings}
+        sector_map.update({leg["identifier"]:leg["new_position"]["sector"] for leg in legs if "new_position" in leg})
+        plan["entry_portfolio_limits"] = {
+            "max_name_weight":cap, "min_cash_fraction":min_cash,
+            "sector_limits":deepcopy(sector_limits), "equity_sectors":sector_map}
+        plan["basket_preview"]["entry_portfolio_limits"] = deepcopy(plan["entry_portfolio_limits"])
     events: list[dict[str, Any]] = []
     for leg in legs:
         leg_id = leg["leg_id"]
@@ -411,8 +429,17 @@ def run_unified_portfolio(payload: Mapping[str, Any]) -> dict[str, Any]:
                          "max_signal_data_age_seconds",minimum=0)
         candidates = validate_candidates(data.get("signals"),as_of=as_of,
                                           max_age_seconds=max_age)
-        if any(c.symbol not in {h.symbol for h in account.holdings} for c in candidates):
+        unheld = {c.symbol for c in candidates} - {h.symbol for h in account.holdings}
+        new_positions = object_map(data.get("new_positions", {}), "new_positions")
+        if unheld - set(new_positions):
             raise ValueError("OMS_UNHELD_EQUITY_UNSUPPORTED")
+        if set(new_positions) != unheld:
+            raise ValueError("NEW_EQUITY_CONTRACTS_MUST_EXACTLY_MATCH_UNHELD_CANDIDATES")
+        for c in candidates:
+            if c.symbol in new_positions:
+                entry = validate_entry(new_positions[c.symbol], identifier=c.symbol, as_of=as_of, max_age_seconds=120)
+                if (entry["security_id"], entry["sector"]) != (c.security_id, c.sector):
+                    raise ValueError("NEW_EQUITY_SIGNAL_IDENTITY_MISMATCH")
         allocation = optimize_target(candidates,account,market,constraints,paper=paper,as_of=as_of.isoformat())
         gate = _risk_gate(candidates,account,allocation,market,constraints,history)
         if gate["block_reasons"]:
@@ -420,7 +447,7 @@ def run_unified_portfolio(payload: Mapping[str, Any]) -> dict[str, Any]:
                             risk=gate,block_reasons=gate["block_reasons"])
         ledger,plan,events,statistics = _build_paper_inputs(
             account,as_of,allocation,constraints,paper,
-            float(constraints.get("uniform_equity_shock",.2)))
+            float(constraints.get("uniform_equity_shock",.2)), new_positions)
         if not plan:
             return {**SAFETY,"method":"unified_portfolio_engine_v1",
                     "decision":"NO_REBALANCE_NEEDED","block_reasons":[],
@@ -437,7 +464,9 @@ def run_unified_portfolio(payload: Mapping[str, Any]) -> dict[str, Any]:
         actual = replay["account_replay"]
         # Independent reconciliation against OMS fills, not target positions:
         fills = replay["fill_records"]
-        expected_shares = {h.symbol:h.shares for h in account.holdings}
+        expected_shares = {**{s:0 for s in new_positions}, **{h.symbol:h.shares for h in account.holdings}}
+        original_prices = {**{s:c["mark_price"] for s,c in new_positions.items()},
+                           **{h.symbol:h.price for h in account.holdings}}
         spent = 0.
         receivable = 0.
         fees_paid = 0.
@@ -448,7 +477,7 @@ def run_unified_portfolio(payload: Mapping[str, Any]) -> dict[str, Any]:
             symbol = leg["identifier"]
             qty, px, fee_paid = fill["quantity"],fill["price"],fill["fee"]
             fees_paid += fee_paid
-            original_price = next(h.price for h in account.holdings if h.symbol == symbol)
+            original_price = original_prices[symbol]
             slip_paid += qty*original_price*finite(paper.get("slippage_bps",0.),"slippage_bps",minimum=0)/10000
             impact_paid += qty*original_price*finite(paper.get("market_impact_bps",0.),"market_impact_bps",minimum=0)/10000
             if fill["action"] == "BUY_EQUITY":
@@ -507,7 +536,7 @@ def run_unified_portfolio(payload: Mapping[str, Any]) -> dict[str, Any]:
             "analytics":analytics,
             "limitations":["synthetic security IDs, not historically verified",
                            "self-generated what-if is not a broker What-If response",
-                           "no new tickers in existing Paper OMS",
+                           "new cash equity entries require explicit synthetic identity and dated mark evidence",
                            "not a point-in-time validated or tradable backtest",
                            "no broker margin verification or real order authority"],
         }

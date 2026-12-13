@@ -51,8 +51,8 @@ def _policy_values(policy: Mapping[str, Any]) -> dict[str, float]:
         raise ValueError("drawdown policy thresholds must be strictly increasing")
     if policy["max_data_age_seconds"] == 0:
         raise ValueError("max_data_age_seconds must be positive")
-    if policy["max_gross_leverage"] < 1 or policy["max_gross_leverage"] > 4:
-        raise ValueError("max_gross_leverage must be between 1 and 4")
+    if policy["max_gross_leverage"] <= 0 or policy["max_gross_leverage"] > 4:
+        raise ValueError("max_gross_leverage must be positive and at most 4")
     for key in (
         "max_stress_loss_fraction", "min_excess_liquidity_fraction",
         "max_single_order_fraction", "max_option_premium_fraction"

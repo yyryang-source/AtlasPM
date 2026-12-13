@@ -1,6 +1,6 @@
 """Single-account, multi-asset *proposal* planner. Never places orders.
 
-Supports existing long stocks/USTs, existing long option exits, new protective
+Supports existing stocks/USTs, explicit synthetic cash equity entries, long option exits, new protective
 puts, and margin repayment. Orders are hypothetical and immutable.
 All brokerage previews in JSON are untrusted simulation inputs.
 """
@@ -16,6 +16,8 @@ from datetime import date
 
 from typing import Any, Mapping
 
+from atlaspm.execution.equity_entry import (validate_entry, validate_entry_scope,
+                                             validate_entry_portfolio_limits, entry_portfolio_risk)
 from atlaspm.execution.institutional_gate import assess_institutional_intent
 from atlaspm.execution.institutional_ledger import build_institutional_ledger, _position
 from atlaspm.execution.order_algorithms import validate_execution_policy
@@ -129,6 +131,8 @@ def propose_multi_asset_batch(
         action = leg.get("action")
         if action not in {"BUY_EQUITY", "SELL_EQUITY", "BUY_TREASURY", "SELL_TREASURY", "BUY_PUT", "SELL_OPTION", "REPAY_MARGIN"}:
             raise ValueError(f"Unsupported leg action: {action}")
+        if "new_position" in leg and action != "BUY_EQUITY":
+            raise ValueError("NEW_EQUITY_CONTRACT_ONLY_FOR_BUY_ENTRY")
         leg_id = _id(leg.get("leg_id"), f"legs[{i}].leg_id")
         if any(x["leg_id"] == leg_id for x in order_legs):
             raise ValueError("Duplicate leg_id")
@@ -142,7 +146,18 @@ def propose_multi_asset_batch(
             identifier = _id(leg.get("identifier"), f"{leg_id}.identifier")
             key = ("equity", identifier)
             if key not in initial_keys:
-                raise ValueError("Equity BUY/SELL is limited to existing long positions")
+                if action != "BUY_EQUITY" or "new_position" not in leg:
+                    raise ValueError("NEW_EQUITY_REQUIRES_EXPLICIT_ENTRY_CONTRACT")
+                if key in source_by_key or any(p["identifier"] == identifier for p in source_positions):
+                    raise ValueError("NEW_EQUITY_DUPLICATE_OR_COLLIDING_IDENTITY")
+                if sum(x.get("identifier") == identifier for x in plan["legs"]) != 1:
+                    raise ValueError("NEW_EQUITY_REQUIRES_ONE_ENTRY_LEG")
+                validate_entry_scope(ledger_payload, plan, account)
+                source_by_key[key] = validate_entry(
+                    leg["new_position"], identifier=identifier, as_of=ledger["valuation_at"],
+                    max_age_seconds=min(max_age, ledger_payload["max_mark_age_seconds"]))
+            elif "new_position" in leg:
+                raise ValueError("NEW_EQUITY_CONTRACT_CANNOT_REDEFINE_EXISTING_POSITION")
             pos = source_by_key[key]
             mark = _num(pos.get("mark_price"), f"{identifier}.mark_price", positive=True)
             if _num(pos.get("mark_age_seconds"), f"{identifier}.mark_age_seconds") > max_age:
@@ -229,7 +244,7 @@ def propose_multi_asset_batch(
             underlying = _id(leg.get("underlying"), f"{leg_id}.underlying")
             if ("option", option_id) in source_by_key:
                 raise ValueError("This prototype buys only new protective put contracts")
-            if ("equity", underlying) not in source_by_key:
+            if ("equity", underlying) not in initial_keys:
                 raise ValueError("Protective put requires underlying equity in this account")
             contracts = _integer(leg.get("contracts"), f"{leg_id}.contracts")
             multiplier = _integer(leg.get("multiplier"), f"{leg_id}.multiplier")
@@ -337,6 +352,17 @@ def propose_multi_asset_batch(
     ledger_balanced = abs(accounting_gap) <= max(0.01, abs(marked_before) * 1e-10)
     if not ledger_balanced:
         blockers.append("PRO_FORMA_LEDGER_DOES_NOT_BALANCE")
+    new_entries = {key[1]:p["sector"] for key,p in source_by_key.items() if key not in initial_keys and key[0] == "equity"}
+    if new_entries:
+        sectors = {p["identifier"]:p.get("sector") for p in source_positions if p["type"] == "equity"}
+        limits = validate_entry_portfolio_limits(plan.get("entry_portfolio_limits"), equity_sectors={**sectors, **new_entries})
+        entry_preview = plan.get("basket_preview")
+        if not isinstance(entry_preview, dict) or entry_preview.get("entry_portfolio_limits") != limits:
+            blockers.append("NEW_EQUITY_PREVIEW_PORTFOLIO_LIMITS_NOT_BOUND")
+        blockers.extend(entry_portfolio_risk(limits, projected, net_liquidation=proforma_nlv,
+                                            cash=settled_cash, payable=payable)["breaches"])
+    elif "entry_portfolio_limits" in plan:
+        raise ValueError("NEW_EQUITY_LIMITS_REQUIRE_NEW_ENTRY")
     gross_after = sum(row["gross_notional"] for row in projected)
     denominator = max(proforma_nlv, 1e-8)
     modeled_gross = gross_after / denominator
