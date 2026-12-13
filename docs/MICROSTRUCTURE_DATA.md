@@ -205,3 +205,114 @@ Validation uses synthetic fixtures only: `python -W error::ResourceWarning -m
 unittest tests.data.test_microstructure -v` covers both formats, real SQLite
 transactions, concurrent duplicate imports, reconstruction, corruption, budgets,
 rights gating and the main CLI/research path. No live service was contacted.
+
+## Explicit submission to the existing Central inbox
+
+An operator can submit a reviewed descriptive observation to the existing
+`alpha_inbox` and its single Central AI worker. Submission does not call a model.
+The report alone is not an inbox receipt, an AI decision, or an order permission.
+This route accepts nonfixture stock/ETF streams only; other asset types and
+synthetic fixtures remain report-only because this inbox uses ticker universes.
+
+The ticker must be corroborated against the delivered `conid:<integer>` using the
+existing dated security identity ledger. A caller-provided symbol is insufficient.
+Use the existing claim workflow with retained evidence files under `local_data/`:
+
+```sh
+atlaspm market-db hf-5m-security-ingest-v53 --claims local_data/identity-claims.jsonl --preview
+atlaspm market-db hf-5m-security-ingest-v53 --claims local_data/identity-claims.jsonl --expected-sha256 REVIEWED_CLAIMS_SHA256
+atlaspm market-db hf-5m-security-snapshot-v53 --as-of 2026-12-12 --trade-date 2026-12-12
+```
+
+An `IDENTITY` assertion includes `record_id`, `record_type`, `source_family`,
+`source_url`, `evidence_path`, `evidence_sha256`, `known_date`, `reviewer`,
+`state="ASSERTED"` and a payload with `security_id`, `symbol`, `exchange`,
+`valid_from`, `valid_to`. The existing resolver requires corroboration from two
+declared source families with distinct evidence hashes, an applicable validity
+interval, no unresolved claims, and `known_date` strictly before the cutoff's UTC
+date. Same-day claims are not visible because this ledger has date precision.
+Sources and independence remain operator assertions, not independently verified
+provider identity. Submission bounds this existing ledger to 5,000 claims / 16 MiB
+of claim JSON and 128 referenced files / 64 MiB of source evidence. Source files
+must remain available and unchanged for subsequent worker consumption.
+
+Enable IBKR in the runtime configuration and attest retention rights as above.
+Local AI processing requires its own explicit rights setting:
+
+```sh
+export ATLASPM_IBKR_LOCAL_AI_RIGHTS=1
+```
+
+Only set this after reviewing the applicable local processing rights. No external
+AI processing right is inferred. Current provider, retention and local AI policy
+are enforced again by the existing inbox writer and worker.
+
+First save a request such as the following in `local_data/liquidity-preview.json`,
+using the actual identity, stream ID and current explicit observation cutoff:
+
+```json
+{"route":"microstructure","dataset":"depth_events","stream_id":"capture-session-1","symbol":"AAA","as_of":"2026-12-12T16:00:00Z","limit":1000,"max_age_seconds":60}
+```
+
+```sh
+atlaspm system research --file local_data/liquidity-preview.json --output local_data/liquidity-reviewed.json
+```
+
+Inspect the report and copy its `report_sha256` into the explicit submission
+request. Keep the same cutoff and query parameters, including any nondefault
+`database`, `after_id`, `limit` or freshness budget:
+
+```json
+{"route":"microstructure_submit","dataset":"depth_events","stream_id":"capture-session-1","symbol":"AAA","security_id":"conid:900001","as_of":"2026-12-12T16:00:00Z","limit":1000,"max_age_seconds":60,"expected_sha256":"COPY_THE_REVIEWED_REPORT_SHA256"}
+```
+
+```sh
+atlaspm system research --file local_data/liquidity-submit.json --output local_data/liquidity-inbox-receipt.json
+```
+
+These identifiers and timestamps illustrate the schema; they are not a supplied
+live dataset. The submit command recomputes the original report, compares the
+exact hash, rechecks dated identity and file hashes, and refuses newly retained
+events after the reviewed cursor. Empty, truncated (`has_more`), synthetic,
+quality-flagged, expired and invalid-book reports cannot enter this route. Trade
+pages require actual observed trades. Freshness is measured from the oldest
+included trade receipt or oldest retained book level, not the time of submission.
+Maximum freshness is 3,600 seconds; the default is 60 seconds.
+
+The receipt contains the actual existing inbox `evidence_id`, retained report
+hash, insertion count, receipt/expiry timestamps and
+`central_decision_status="PENDING_EXISTING_ALPHA_INBOX_WORKER"`. The optional
+`inbox_path` must remain under `local_data/`; leave it unset for the existing
+worker's default store. Repeating a source/cursor submission, changing its cutoff
+or increasing its freshness budget cannot renew the same evidence. An already
+expired receipt returns `EXPIRED_WITHOUT_RENEWAL` and inserts no new row.
+
+To explicitly run the existing configured local-model worker against the default
+inbox, use its established entry point:
+
+```sh
+python -m atlaspm.research.alpha_inbox --symbol AAA --model YOUR_INSTALLED_LOCAL_MODEL --cycles 1
+```
+
+This last command performs actual local inference when eligible evidence exists;
+the preview and submit commands do not. The worker rechecks the structured
+observation before constructing model context and rechecks candidate evidence
+after inference. A subsequent delivery/disconnect, changed identity ledger or
+source file, revoked rights, corruption or expired receipt prevents the old
+observation from supporting a new decision. An old `as_of` argument cannot revive
+it. Checks are bounded by the existing 24-row selected context. Excluded rows
+increase the context's `omitted` count, and empty valid context yields `NO_TRADE`.
+Retain the same workspace and market database path for replay verification.
+
+The structured observation contains hashes, typed identity, the original cutoff,
+cursor, descriptive measurements and null expected return/direction. It carries
+no numeric forecast, execution certification or permission. Central outputs
+remain candidates only. Local mutation checks do not authenticate an IBKR wire,
+prove complete market coverage, or replace execution-time market validation.
+
+`python -W error::ResourceWarning -m unittest tests.research.test_liquidity_submission
+tests.test_alpha_inbox -v` exercises real retained delivery, identity ledger,
+inbox and decision records, plus CLI submission, deduplication, rights revocation,
+identity changes, expired/historical replay, superseding events before/during
+inference and report/receipt corruption. Its generated unverified deliveries and
+fake local-model responses are test inputs only; no real model or service is used.

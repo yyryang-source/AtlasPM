@@ -38,7 +38,7 @@ def routes():
         "doctor": {"implementation": "offline_config_and_integrity_checks", "network": False},
         "data-sync": {"implementation": "configured_existing_source_adapters", "gate": "explicit_network_and_provider_rights"},
         "research": {"implementation": "current_research_and_structured_local_file_routes", "network": False,
-                     "file_routes": ["fundamentals", "local_specialists", "microstructure", "training_panel"]},
+                     "file_routes": ["fundamentals", "local_specialists", "microstructure", "microstructure_submit", "training_panel"]},
         "train": {"implementation": "reviewed_training_or_explicit_synthetic_training", "gate": "signed_exact_dataset_admission"},
         "backtest": {"implementation": "independently_reviewed_cash_replay_or_explicit_synthetic_or_exploratory",
                      "gate": "signed_exact_backtest_scope_request", "default_formal_backtest_admission": False},

@@ -10,10 +10,11 @@ from atlaspm.data import unified
 from atlaspm.data.market_db import DB_PATH
 from atlaspm.data.microstructure import FLAGS, time_us, iso_us, _integer
 from atlaspm.research.research_contract import contract
+from atlaspm.research.training_registry import digest
 
 
 def review(*, dataset, stream_id, as_of, after_id=0, limit=1000,
-           database=DB_PATH, max_age_seconds=60):
+           database=DB_PATH, max_age_seconds=60, symbol=None):
     _integer(max_age_seconds, "RESEARCH_AGE_LIMIT", 1, 3600)
     page = unified.read_microstructure(dataset, stream_id=stream_id, as_of=as_of,
                                       after_id=after_id, limit=limit, database=database)
@@ -65,8 +66,17 @@ def review(*, dataset, stream_id, as_of, after_id=0, limit=1000,
                              "Collector sequence does not establish exchange completeness or executable liquidity"],
             "invalidation": ["Gap, disconnect, crossed book, absent snapshot or expired receipt"],
             "synthetic_fixture": scope["synthetic_fixture"]}, as_of=as_of)
-    return {**FLAGS, "schema": "atlaspm_liquidity_research_v1", "status": "DESCRIPTIVE_LIQUIDITY_REVIEW" if events else "NO_VISIBLE_OBSERVATIONS",
+    identity = None
+    if symbol is not None:
+        from atlaspm.research.liquidity_submission import identity_binding
+        if scope["synthetic_fixture"] or scope["asset_type"] not in {"stock", "etf"}:
+            raise ValueError("LIQUIDITY_SUBMISSION_REQUIRES_RETAINED_EQUITY_IDENTITY")
+        identity = identity_binding(symbol=symbol, security_id=scope["security_id"], as_of=as_of)
+    report = {**FLAGS, "schema": "atlaspm_liquidity_research_v1", "status": "DESCRIPTIVE_LIQUIDITY_REVIEW" if events else "NO_VISIBLE_OBSERVATIONS",
             "security_id": scope["security_id"], "conid": scope["conid"], "stream_id": stream_id,
+            "asset_type": scope["asset_type"], "symbol": symbol, "identity_binding": identity,
+            "query": {"dataset": dataset, "after_id": after_id, "limit": limit, "max_age_seconds": max_age_seconds},
+            "oldest_trade_received_at": min((event["received_at"] for event in trades), default=None),
             "as_of": iso_us(cutoff), "synthetic_fixture": scope["synthetic_fixture"],
             "data_origin": "synthetic_fixture" if scope["synthetic_fixture"] else "operator_delivered_not_authenticated_live_wire",
             "trade_metrics": trade_metrics, "book_metrics": book_metrics,
@@ -75,3 +85,4 @@ def review(*, dataset, stream_id, as_of, after_id=0, limit=1000,
             "page_rows": len(events), "input_sha256": sorted(evidence), "research_contract": research,
             "coverage_verified": False, "source_event_time_verified": False,
             "exchange_sequence_available": False, "direction": None, "expected_return": None}
+    return {**report, "report_sha256": digest(report)}

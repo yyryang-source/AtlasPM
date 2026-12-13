@@ -73,6 +73,10 @@ def context(rows, *, as_of, universe):
             if len(selected) < 24 and size + n <= 24000:
                 selected.append(row)
                 size += n
+    # Structured liquidity can be superseded while waiting in the same inbox.
+    # Check after selection to bound reconstructions to the 24-row context cap.
+    from atlaspm.research.liquidity_submission import observation_current
+    selected = [row for row in selected if observation_current(row, as_of=cutoff.isoformat())]
     return {"as_of": cutoff.isoformat(), "universe": universe, "evidence": selected,
             "omitted": len(unique)-len(selected), "providers": sorted({r["provider"] for r in selected}), "coverage_complete": False}
 

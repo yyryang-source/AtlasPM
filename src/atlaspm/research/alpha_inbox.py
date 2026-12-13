@@ -192,10 +192,14 @@ def run_once(*, universe, model, path=PATH, queue_path=event_queue.PATH, inferen
             if paused():
                 return _report("PAUSED")
             finished = datetime.now(UTC)
-            if any(_time(item["expires_at"]) <= finished for item in result["opportunities"]):
-                # Do not store an internally inconsistent CANDIDATES result.
+            if result["opportunities"]:
+                # A retained liquidity capture or its rights/identity may have
+                # changed while inference was running. Reuse the same bounded
+                # context gate before persisting any candidate that cites it.
+                current = context(snapshot["evidence"], as_of=finished.isoformat(), universe=universe)
+                active_ids = {row["evidence_id"] for row in current["evidence"]}
                 result = {**result, "opportunities": [item for item in result["opportunities"]
-                                                     if _time(item["expires_at"]) > finished]}
+                    if _time(item["expires_at"]) > finished and set(item["evidence_ids"]) <= active_ids]}
                 result["status"] = "CANDIDATES" if result["opportunities"] else "NO_TRADE"
             with db:
                 db.execute("BEGIN IMMEDIATE")

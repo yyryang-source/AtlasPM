@@ -48,13 +48,18 @@ def _research(args):
         from atlaspm.research.current_research import inspect
         return {**inspect(as_of=args.as_of or datetime.now(UTC).isoformat()), "exit_code": 0}
     request = _read(args.file)
-    if request.get("route") == "microstructure":
+    if request.get("route") in {"microstructure", "microstructure_submit"}:
         from atlaspm.research.liquidity_research import review
+        from atlaspm.research.liquidity_submission import submit
         required = {"route", "dataset", "stream_id", "as_of"}
-        optional = {"after_id", "limit", "database", "max_age_seconds"}
+        optional = {"after_id", "limit", "database", "max_age_seconds", "symbol"}
+        if request["route"] == "microstructure_submit":
+            required |= {"symbol", "security_id", "expected_sha256"}
+            optional |= {"inbox_path"}
         if not required <= set(request) or set(request) - required - optional:
             raise ValueError("SYSTEM_MICROSTRUCTURE_REQUEST_SCHEMA")
-        return {**review(**{k: v for k, v in request.items() if k != "route"}), "exit_code": 0}
+        operation = submit if request["route"] == "microstructure_submit" else review
+        return {**operation(**{k: v for k, v in request.items() if k != "route"}), "exit_code": 0}
     if request.get("route") == "training_panel":
         from atlaspm.research.reviewed_export import export_gateway_panel
         required = {"route", "source", "start", "end", "symbols", "features", "availability_csv", "output"}
