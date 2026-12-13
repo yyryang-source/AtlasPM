@@ -111,6 +111,11 @@ def configuration(raw):
     return result
 
 
+def _fixture_source(value):
+    """Reject explicit fixture labels. Missing labels never prove authenticity."""
+    return isinstance(value, str) and any(tag in value.casefold() for tag in ("fixture", "synthetic"))
+
+
 def _panel(payload):
     """Typed locally prepared panel; no conversion to SYN identities or sources."""
     fields={"mode","synthetic_fixture","data_origin","providers","feature_names","sessions"}
@@ -125,7 +130,7 @@ def _panel(payload):
         raise ValueError("REVIEWED_PANEL_PROVIDERS")
     if origin=="deterministic_test_fixture" and providers!=["deterministic_test_fixture"]:
         raise ValueError("REVIEWED_TEST_FIXTURE_SOURCE_REQUIRED")
-    if origin=="external_data" and "deterministic_test_fixture" in providers:
+    if origin=="external_data" and any(_fixture_source(p) for p in providers):
         raise ValueError("REVIEWED_PANEL_FIXTURE_CANNOT_BE_REAL")
     names=payload["feature_names"]
     if (not isinstance(names,list) or not 1<=len(names)<=128 or len(set(names))!=len(names)

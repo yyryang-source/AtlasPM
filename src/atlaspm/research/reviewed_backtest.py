@@ -93,8 +93,6 @@ def _dataset(payload, config):
             assets.append({k: v for k, v in asset.items() if k not in {"open", "volume"}})
         panel["sessions"].append({"date": row["date"], "close_at": row["close_at"], "assets": assets})
     admission._panel(panel)
-    if payload["data_origin"] == "external_data" and any("synthetic" in p or "fixture" in p for p in payload["providers"]):
-        raise ValueError("REVIEWED_BACKTEST_FIXTURE_CANNOT_BE_REAL")
     if not isinstance(config["score_feature"], str) or config["score_feature"] not in payload["feature_names"]:
         raise ValueError("REVIEWED_BACKTEST_SCORE_FEATURE_REQUIRED")
     sectors = payload["sectors"]
@@ -145,6 +143,8 @@ def _event_evidence(evidence, payload):
             or any(body.get(k) != v for k, v in expected.items())
             or not isinstance(body["source_reference"], str) or not 8 <= len(body["source_reference"]) <= 1000):
             raise ValueError("REVIEWED_BACKTEST_EVENT_FREE_EVIDENCE_REQUIRED:" + role)
+        if payload["data_origin"] == "external_data" and admission._fixture_source(body["source_reference"]):
+            raise ValueError("REVIEWED_BACKTEST_FIXTURE_EVIDENCE_CANNOT_BE_REAL:" + role)
 
 
 def _code_digest():

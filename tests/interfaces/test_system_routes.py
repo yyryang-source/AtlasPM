@@ -78,6 +78,21 @@ class SystemRouteTests(unittest.TestCase):
         export.assert_called_once_with(**{k: v for k, v in data.items() if k != "route"})
         self.assertFalse(result["training_data_authorized"])
 
+    def test_backtest_panel_cannot_downgrade_to_training_or_override_origin(self):
+        data = {"route": "backtest_panel", "source": "hf", "start": "2020-01-02", "end": "2020-01-31",
+                "symbols": ["AAA", "BBB"], "features": ["intraday_return"],
+                "availability_csv": "local_data/receipts.csv", "output": "local_data/panel.json",
+                "backtest_scope": "local_data/replay_scope.json"}
+        self.assertIn("backtest_panel", self.invoke("status")["routes"]["research"]["file_routes"])
+        with patch("atlaspm.research.reviewed_export.export_gateway_panel", return_value={
+                "status": "BACKTEST_PANEL_PREPARED_APPROVAL_REQUIRED", "formal_backtest_authorized": False}) as export:
+            result = self.invoke("research", "--file", self.write("export.json", data))
+            for bad in ({"source": "sqlite"}, {"test_fixture": True}, {"route": "training_panel"},
+                        {"backtest_scope": None}, {"backtest_scope": ""}, {"approved_for_backtest": True}):
+                self.invoke("research", "--file", self.write("export.json", {**data, **bad}), expected=2)
+        export.assert_called_once_with(**{k: v for k, v in data.items() if k != "route"})
+        self.assertFalse(result["formal_backtest_authorized"])
+
     def test_exploratory_backtest_uses_existing_walk_forward_and_preserves_formal_gate(self):
         root = Path(__file__).resolve().parents[2]
         prices = Path("local_data/prices.csv")

@@ -60,12 +60,17 @@ def _research(args):
             raise ValueError("SYSTEM_MICROSTRUCTURE_REQUEST_SCHEMA")
         operation = submit if request["route"] == "microstructure_submit" else review
         return {**operation(**{k: v for k, v in request.items() if k != "route"}), "exit_code": 0}
-    if request.get("route") == "training_panel":
+    if request.get("route") in {"training_panel", "backtest_panel"}:
         from atlaspm.research.reviewed_export import export_gateway_panel
         required = {"route", "source", "start", "end", "symbols", "features", "availability_csv", "output"}
         optional = {"max_rows", "memory", "threads"}
+        if request["route"] == "backtest_panel":
+            scope = request.get("backtest_scope")
+            if not isinstance(scope, str) or not scope.strip() or request.get("source") != "hf":
+                raise ValueError("SYSTEM_BACKTEST_HF_SCOPE_REQUIRED")
+            required.add("backtest_scope")
         if not required <= set(request) or set(request) - required - optional:
-            raise ValueError("SYSTEM_TRAINING_PANEL_REQUEST_SCHEMA")
+            raise ValueError("SYSTEM_" + request["route"].upper() + "_REQUEST_SCHEMA")
         return {**export_gateway_panel(**{k: v for k, v in request.items() if k != "route"}), "exit_code": 0}
     if request.get("route") == "fundamentals":
         from atlaspm.research.alpha_fundamentals import extract, research

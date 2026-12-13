@@ -70,12 +70,86 @@ its observation and no later than that cutoff. The subsequent session's open is
 the earliest simulated execution. Current-session volume never limits an order
 at that same session's open: the kernel uses prior completed-session volume.
 
-The data shape extends the existing typed reviewed training panel with opening
-marks, share volume, sectors and prior-known universe metadata. It does not
-reinterpret a training panel's close or adjusted price as an opening execution
-price. Obtain and reconcile these additional fields from source records before
-requesting review. The existing factor-panel exporter alone does not produce
-this replay extension or authorize this backtest.
+The [existing factor-panel exporter](REVIEWED_TRAINING.md) can now add
+opening marks, share volume, sectors and prior-known universe evidence to
+a separate replay dataset. Already prepared reviewed panels remain supported.
+
+### Prepare a replay panel from the Gateway
+
+Use only local HF regular-session 5-minute partitions with strict NYSE
+calendar factors. Adjusted SQLite closes cannot provide an execution open.
+This route accepts 2–20 securities, 2–260 NYSE sessions and 1–16 registered
+features. The example dates and identifiers below describe the request
+format. Replace every example with the actual reviewed scope.
+
+Run the existing offline structural check after maintaining the selected
+months. The output includes an `evidence_id` covering factor, bar, metadata
+and lookback hashes. A changed source requires a fresh preflight and review.
+
+```sh
+python -m atlaspm.data.unified_pipeline factor-preflight --start-month 2020-01 --end-month 2020-01
+```
+
+Prepare `local_data/review/replay-scope.json` with the first and last actual
+session dates. Reference the independent documentation of rights and
+unadjusted execution prices. Only attest reviewed rights when established.
+
+```json
+{
+  "start": "2020-01-02",
+  "end": "2020-01-31",
+  "data_origin": "external_data",
+  "factor_lineage_id": "REPLACE_WITH_EXACT_PREFLIGHT_EVIDENCE_ID",
+  "symbol_to_security_id": {"AAA": "conid:1", "BBB": "conid:2"},
+  "sectors": {"conid:1": "Sector A", "conid:2": "Sector B"},
+  "universe_known_at": "2019-12-31T19:00:00Z",
+  "price_adjustment": "unadjusted",
+  "volume_unit": "shares",
+  "source_reference": "REPLACE_WITH_REVIEWED_PRICE_AND_LICENSE_RECORD",
+  "backtest_rights_reviewed": true
+}
+```
+
+Use the same availability CSV fields as training. Each timestamp must cover
+the latest input used to compute that session's features and closing marks.
+Prepare `local_data/review/export.json` and invoke the unified command.
+
+```json
+{
+  "route": "backtest_panel",
+  "source": "hf",
+  "start": "2020-01-02",
+  "end": "2020-01-31",
+  "symbols": ["AAA", "BBB"],
+  "features": ["intraday_return"],
+  "availability_csv": "local_data/review/availability.csv",
+  "backtest_scope": "local_data/review/replay-scope.json",
+  "output": "local_data/review/replay.json"
+}
+```
+
+```sh
+atlaspm system research --file local_data/review/export.json
+```
+
+The exporter verifies fixed membership from the preceding UTC date of the
+universe cutoff and again on each trading date. It recomputes stored factors
+using the same algorithm, then reads exchange-calendar slots through the
+Gateway in batches of 512. Each slot must cover five distinct minutes.
+Opening and closing buckets require positive volume. The first bar provides
+the open. Final price, total shares, counts and last timestamp must agree
+with the factor partition. Gaps, fractional shares, out-of-order keys,
+changed sources and explicit synthetic provenance on an external request
+block publication.
+
+The report preserves the original `UNVERIFIED_HF_RAW` metadata. Source
+authenticity, the operator's price-basis statement, true availability,
+coverage and legal rights still require independent review. The prepared
+dataset has no authorization. Bind the scope file and the generated
+`replay.lineage.json` in the signed evidence, for example as `data_rights`
+and `quality_review` when the referenced records support those roles.
+Supply the other four categories including the exact event assertions
+below. A new export never replaces an existing file with different bytes.
 
 Software fixtures must use `synthetic_fixture: true`,
 `data_origin: "deterministic_test_fixture"`, and the single provider/source

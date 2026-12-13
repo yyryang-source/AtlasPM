@@ -76,6 +76,18 @@ lineage sidecar, pending independent review. See
 the six evidence categories and the exact signed admission workflow. Neither
 export nor a configuration flag certifies the data or approves training.
 
+The `backtest_panel` route requires the same request fields with `source`
+set to `hf` and a local `backtest_scope` path. Strict factor reconciliation,
+exchange-session coverage, prior identities and actual opening/volume
+evidence are required. See [cash replay preparation](REVIEWED_BACKTEST.md).
+Neither panel route accepts a fixture override or authorizes a run.
+
+See [industry rotation](INDUSTRY_RESEARCH.md) for the `local_specialists`
+industry task and [retained trades and depth](MICROSTRUCTURE_DATA.md) for
+the distinct `microstructure` and `microstructure_submit` requests.
+The latter explicitly references a reviewed preview and its exact digest.
+It cannot enable a network call or grant a trading permission.
+
 For a custom synthetic numerical training request, use
 `atlaspm system train --synthetic --file local_data/training-request.json`.
 The object contains exactly `payload` (the existing explicitly synthetic
