@@ -6,9 +6,10 @@
 
 The `integration/final-system-release` branch and
 [PR #123](https://github.com/yyryang-source/AtlasPM/pull/123) integrate the
-workstation runtime, dated fundamental research, reviewed-data numerical
-training and existing portfolio/OMS lifecycle. This is a development candidate;
-**SOFTWARE_COMPLETE has not been established**. Synthetic validation, configured
+workstation runtime, dated fundamental and industry research, retained trades
+and depth, independently reviewed training and cash replay, and the synthetic
+portfolio and order lifecycle. This branch remains a development candidate.
+**SOFTWARE_COMPLETE remains false**. Synthetic validation, configured
 credentials, source certification, model approval and broker permission are
 separate states. See [release evidence and remaining scope](ATLASPM_FINAL_RELEASE_REPORT.md).
 
@@ -41,7 +42,13 @@ substituted for missing production data.
 [API configuration](docs/API_CONFIGURATION.md) ·
 [Reviewed training and factor export](docs/REVIEWED_TRAINING.md) ·
 [Fundamental inputs and formulas](docs/FUNDAMENTAL_RESEARCH.md) ·
-[Quote-driven synthetic execution](docs/quant/PAPER_OMS.md)
+[Industry research](docs/INDUSTRY_RESEARCH.md) ·
+[Trades, depth and liquidity review](docs/MICROSTRUCTURE_DATA.md) ·
+[Reviewed cash replay and Gateway preparation](docs/REVIEWED_BACKTEST.md) ·
+[Quote-driven synthetic execution](docs/quant/PAPER_OMS.md) ·
+[Cash entry through model feedback](docs/NEW_EQUITY_ENTRY.md) ·
+[Historical passive fill estimates](docs/PASSIVE_FILL_RESEARCH.md) ·
+[Locked installation](docs/DEPENDENCIES.md)
 
 ## Start here (Windows PowerShell)
 

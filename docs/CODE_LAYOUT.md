@@ -29,6 +29,9 @@ Current integrated entry points supplement the historical migration inventory:
 | Unified configuration and foreground service | `framework/configuration.py`, `framework/system_runtime.py`, `commands/runtime_cli.py` |
 | Trained model through reconciled synthetic feedback | `framework/trained_cycle.py`, existing `training_engine.py` / `training_artifacts.py` / `training_registry.py` |
 | Reviewed factor export and signed training scope | `research/reviewed_export.py`, `research/reviewed_training.py` |
+| Strict execution marks and independently signed cash replay | `research/reviewed_export.py`, `research/reviewed_backtest.py`, `engine/replay.py` |
+| Industry, liquidity and market depth | `research/industry_research.py`, `data/microstructure.py`, `research/liquidity_research.py`, `research/liquidity_submission.py` |
+| Synthetic stock entries and empirical fill diagnostics | `execution/equity_entry.py`, `research/passive_fill.py` |
 | PIT financial statements and valuation | `data/sec_fundamental_history.py`, `research/alpha_fundamentals.py` |
 | Disclosure recovery and one central evidence inbox | `research/disclosure_jobs.py`, `research/alpha_inbox.py`, `research/unified_alpha_ai.py` |
 | Dated Black–Litterman view mathematics | Existing `engine/allocation.py`, consumed by unified allocation and replay |

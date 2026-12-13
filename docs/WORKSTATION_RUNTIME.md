@@ -36,6 +36,7 @@ subactions connect to the existing business implementations:
 | `research` | Current persisted research, or bounded local request with `--file`; no network |
 | `train --request-id ID` | Exact signed dataset/configuration admission through `reviewed_training`; `--registry` selects the existing research registry |
 | `train --synthetic` | Actual numerical training, saved artifacts, central decision, simulation and matured feedback on packaged synthetic data |
+| `backtest --request-id ID` | Exact, independently signed cash-equity replay through `reviewed_backtest` |
 | `backtest --synthetic` | Existing continuous synthetic research/replay with its configured checkpoint |
 | `backtest --exploratory --file REQUEST` | Existing historical walk-forward on a bounded local CSV; no formal data/backtest certification |
 | `paper --synthetic` | Existing event-to-flat synthetic OMS cycle with independent risk and reconciled attribution |

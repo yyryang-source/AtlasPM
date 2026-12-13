@@ -23,6 +23,19 @@ nonrepudiation. The signing secret must be isolated from untrusted workers.
 Processes sharing the operator's OS account and signing key are not mutually
 isolated. Successful training never promotes a model or grants broker authority.
 
+The reviewed cash replay has a separate backtest reviewer and key. A training
+signature cannot authorize replay. Prepared execution prices require independent
+evidence of an unadjusted basis, share units, complete dated coverage and rights.
+The exporter checks internal consistency and rejects explicit fixture labels
+in externally declared data. Unlabeled files still require source authentication.
+
+Retained IBKR observations require local storage and analysis rights. Submitting
+liquidity evidence to the central inbox additionally requires permitted local AI
+use, a reviewed digest, dated identity and a fresh, complete capture. Superseding
+observations invalidate old evidence. Never publish licensed records or the
+private local reports and database paths. Historical passive fill diagnostics
+cannot instruct the matcher, alter cash or grant execution permission.
+
 Synthetic execution policies cannot consume a manual fill to bypass their
 schedule or liquidity controls. They check dated quote identity, immutable
 quote IDs, price protection, snapshot age and projected child risk before

@@ -11,6 +11,12 @@ flowchart TD
     G --> Q[Quality, identity, availability and lineage checks]
     Q --> R[Structured numerical research and evidence inbox]
     Q --> D[Bounded factor panel export]
+    Q --> H[Retained trade and depth reconstruction]
+    H --> M[Explicit liquidity submission and freshness checks]
+    M --> R
+    D --> X[Strict HF factors and completed session marks]
+    X --> Y[Separate signed backtest scope]
+    Y --> Z[Historical cash replay and settlement]
     D --> A[Exact-data independent signed review]
     A --> T[Existing numerical training kernel and artifact registry]
     T --> P[Held-out predictions and model evaluation]
@@ -18,6 +24,8 @@ flowchart TD
     P --> U
     U --> O[Opportunity and portfolio proposal]
     O --> V[Independent risk veto]
+    E[Explicit synthetic identity and dated entry price] --> V
+    S -. audited report .-> J[Read-only passive fill diagnostics]
     V --> S[Existing synthetic OMS and quote execution policies]
     S --> L[Fill, cash, positions, exit and settlement reconciliation]
     L --> F[Matured prediction error and research tasks]
@@ -25,9 +33,11 @@ flowchart TD
     B[Separately authorized IBKR Paper workflow] --> I[Broker journal and reconciliation]
 ```
 
-The graph describes implemented interfaces and fixture integration, not an
-automatic production approval chain. The trained fixture actually fits and
+The graph covers implemented interfaces and offline integration. Independent
+review is required before an external training or replay run. The trained fixture actually fits and
 reloads estimators and follows the numerical portfolio/OMS feedback path.
+The cash-only scenario starts without inventory. Every new position requires
+matching entry evidence, a risk-approved child and an actual simulated fill.
 Reviewed external-data fitting remains scoped to an exact dataset/configuration;
 it does not admit a live model feed or authorize the downstream broker. The
 single central AI never owns order submission. Existing independent risk and
