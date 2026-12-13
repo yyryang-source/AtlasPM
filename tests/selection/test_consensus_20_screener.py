@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 from datetime import date, timedelta
-import json
 import os
 from pathlib import Path
 import tempfile

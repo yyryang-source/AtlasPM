@@ -1,6 +1,5 @@
 """Offline tests for read-only add/reduce plans and the RMS gate."""
 
-import copy
 import json
 import unittest
 from pathlib import Path

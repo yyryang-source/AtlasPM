@@ -1,7 +1,6 @@
 """Synthetic as-of and chronological replay integration tests."""
 from copy import deepcopy
 from importlib.util import find_spec
-from unittest.mock import patch
 import unittest
 
 from research.test_training_autonomous import fixture, local_workspace, run

@@ -82,7 +82,7 @@ class CertificationV5Tests(unittest.TestCase):
     def test_observed_mapping_scan(self):
         try:
             import duckdb
-            import pandas_market_calendars
+            import pandas_market_calendars as pandas_market_calendars
         except ImportError:
             self.skipTest("Install lake/calendar extras")
         path = hf.output_path("2025-11")

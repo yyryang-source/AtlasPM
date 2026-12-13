@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from atlaspm.data import factor_db, factor_v3, market_db
+from atlaspm.data import factor_db, factor_v3
 
 try:
     import duckdb

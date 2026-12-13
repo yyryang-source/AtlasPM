@@ -1,6 +1,5 @@
 """Mean-variance optimizer validation and accounting invariants."""
 
-import math
 import unittest
 
 from atlaspm.engine.mean_variance import optimize_mean_variance

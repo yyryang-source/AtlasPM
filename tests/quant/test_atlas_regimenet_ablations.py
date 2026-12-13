@@ -1,7 +1,6 @@
 """Atlas native v0.6.1 cost-aware no-trade and dual-head ablation tests."""
 
 import importlib.util
-import math
 import tempfile
 import unittest
 

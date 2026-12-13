@@ -1,5 +1,5 @@
 """Offline institutional report tests. No proprietary documents, API or broker."""
-from datetime import UTC, datetime
+from datetime import datetime
 import json
 import os
 from pathlib import Path

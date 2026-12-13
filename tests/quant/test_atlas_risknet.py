@@ -166,7 +166,7 @@ class OriginalRiskNetTests(unittest.TestCase):
             ):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     run(path,**bad)
-        returns=synthetic_returns()
+        _returns=synthetic_returns()
         with self.assertRaises(ValueError):
             predict_atlas_risknet({"model":"wrong"},[0.1]*11)
 

@@ -5,7 +5,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from importlib.util import find_spec
-from atlaspm.research.training_dataset import build_panel,sequence_for,purged_folds
+from atlaspm.research.training_dataset import build_panel,sequence_for
 from atlaspm.research.training_compact import feature_workspace
 from atlaspm.research.training_stream_panel import build_stream_panel,DiskObservations
 from atlaspm.research.training_engine import train,train_parquet

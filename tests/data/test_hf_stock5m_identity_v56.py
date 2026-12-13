@@ -140,7 +140,7 @@ class ExtractTests(unittest.TestCase):
 class BatchTests(unittest.TestCase):
     def setUp(self):
         try:
-            import duckdb
+            import duckdb as duckdb
         except ImportError:
             self.skipTest("lake extra required")
         self.tmp=TemporaryDirectory()

@@ -6,7 +6,6 @@ import contextlib
 import csv
 from datetime import date, timedelta
 import io
-import json
 import os
 from pathlib import Path
 import tempfile
