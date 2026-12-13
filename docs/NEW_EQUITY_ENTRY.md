@@ -158,3 +158,29 @@ retain the legacy child-limit scope. Missing sector mappings, including for
 additional delivered inventory, fail closed explicitly. The snapshots
 are bounded static synthetic evidence; there is no live market refresh, real
 execution authority, automatic security mapping, or authenticated brokerage state.
+
+## From cash through model feedback
+
+Run `atlaspm system offline` for the packaged two-security cash account.
+The built-in scenario starts with zero inventory, fits two Ridge models on
+disjoint synthetic annual windows, reloads the artifacts, sends predictions
+through the central decision and risk checks and reconciles both long entries.
+Each simulated buy must have matching identity evidence and a passing child
+risk check. Later marks drive sell-only exits, settlement and attribution.
+The exercise compares the matured feedback valuation to opening equity at
+exit. Its temporary registry is removed after the exercise. No credentials
+or external data are used.
+
+For a custom synthetic document with the same explicit contracts, use
+`atlaspm system paper --synthetic --file local_data/entry.json` for fixed
+synthetic research inputs, or the numerical training path with
+
+```sh
+python -m atlaspm.framework.trained_cycle --fixture local_data/entry.json --registry local_data/trained_cycle.sqlite3
+```
+
+Both paths require coverage of the exact market universe by existing holdings
+and new-position observations. An unfilled name never creates inventory.
+An incomplete or rejected entry cannot finalize the feedback cycle. The
+registry persists for the module command. Model-promotion and broker
+permissions remain disabled.

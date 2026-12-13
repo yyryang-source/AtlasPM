@@ -134,6 +134,22 @@ class SystemRouteTests(unittest.TestCase):
         self.assertTrue(paper["attribution"]["reconciled"])
         self.assertFalse(paper["broker_side_effects"])
 
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "optional portfolio optimizer")
+    def test_explicit_cash_only_paper_reaches_entry_settlement_and_risk_refusal(self):
+        from atlaspm.testing_fixtures import cash_entry
+        payload = cash_entry()
+        path = self.write("entry.json", payload)
+        report = self.invoke("paper", "--synthetic", "--file", path)
+        self.assertEqual(report["decision"], "SYNTHETIC_EVENT_TO_FLAT_COMPLETE")
+        self.assertFalse(report["broker_side_effects"])
+        self.assertEqual(report["exit_oms"]["account_replay"]["positions"], [])
+        self.assertEqual(len(report["entry"]["portfolio"]["paper_oms"]["fill_records"]), 2)
+        payload["new_positions"]["AAA"]["mark_price"] = 200
+        self.write("entry.json", payload)
+        blocked = self.invoke("paper", "--synthetic", "--file", path, expected=1)
+        self.assertEqual(blocked["decision"], "ENTRY_BLOCKED")
+        self.assertIn("DIGEST", blocked["reason"])
+
     def test_formal_backtest_and_broker_defaults_stay_closed(self):
         with patch("atlaspm.framework.orchestrator.paper_runtime_cycle", side_effect=AssertionError("broker called")):
             self.invoke("paper", expected=2)

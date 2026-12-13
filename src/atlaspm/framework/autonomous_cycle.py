@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import timedelta
 from atlaspm.engine.contracts import Account,timestamp,finite
-from atlaspm.engine.autonomous_decision import portfolio_cycle
+from atlaspm.engine.autonomous_decision import portfolio_cycle, synthetic_equity_universe
 from atlaspm.engine.unified import _build_paper_inputs
 from atlaspm.execution.institutional_batch import propose_multi_asset_batch
 from atlaspm.execution.paper_oms import replay_paper_orders
@@ -46,7 +46,11 @@ def run_fixture(payload):
     rows=[]
     events=[]
     liquidity={}
-    for h in account.holdings:
+    try:
+        universe=synthetic_equity_universe(payload,account)
+    except (ValueError,TypeError,KeyError,OverflowError) as exc:
+        return {**FLAGS,"decision":"ENTRY_BLOCKED","reason":str(exc)}
+    for h in universe.values():
         # Two fixed synthetic inputs, not genuine trained model predictions.
         for model,value in (("fixture_technical",.12),("fixture_fundamental",.10)):
             event={"mode":"synthetic","security_id":"SYN:"+h.symbol,"kind":model,
@@ -68,7 +72,7 @@ def run_fixture(payload):
     if entry["decision"]!="SYNTHETIC_ENTRY_REVIEW_COMPLETE":
         return {**FLAGS,"decision":"ENTRY_BLOCKED","entry":entry}
     return complete_synthetic_exit(payload, entry, events=events,
-        marks={h.symbol:h.price*.95 for h in account.holdings},
+        marks={h.symbol:h.price*.95 for h in universe.values()},
         exit_at=now+timedelta(days=3), exit_reason="FIXTURE_STOP_5_PERCENT")
 
 
@@ -92,15 +96,22 @@ def complete_synthetic_exit(payload, entry, *, events, marks, exit_at,
         raise ValueError("FIXTURE_ACCOUNT_REQUIRED")
     now=timestamp(payload["as_of"],"as_of")
     exit_at=timestamp(exit_at.isoformat(),"exit_at")
-    if exit_at<=now or set(marks)!={h.symbol for h in account.holdings}:
+    universe=synthetic_equity_universe(payload,account)
+    if exit_at<=now or set(marks)!=set(universe):
         raise ValueError("INVALID_EXIT_TIME_OR_MARK_COVERAGE")
     marks={s:finite(value,"exit_mark",minimum=.000001) for s,value in marks.items()}
     oms=entry["portfolio"]["paper_oms"]
     snapshot=oms["account_replay"]
     if any(o["status"]!="FILLED" for o in oms["orders"]) or snapshot["unsettled_receivable"] or snapshot["unsettled_payable"]:
         return {**FLAGS,"decision":"ENTRY_NOT_FULLY_FILLED_OR_SETTLED","entry":entry}
-    sectors={h.symbol:h.sector for h in account.holdings}
+    sectors={h.symbol:h.sector for h in universe.values()}
     try:
+        for row in snapshot["positions"]:
+            symbol=row["identifier"]
+            if symbol in payload.get("new_positions", {}) and (
+                    row.get("entry_contract")!=payload["new_positions"][symbol]
+                    or row.get("security_id")!="SYN:"+symbol or row.get("sector")!=sectors[symbol]):
+                raise ValueError("EXIT_POSITION_ENTRY_EVIDENCE_MISMATCH")
         positions=_exit_positions(snapshot,marks,sectors)
         exit_account=Account.from_payload({"account_id":account.account_id,"account_type":"cash",
                         "settled_cash":snapshot["settled_cash"],"margin_debt":0,"positions":positions})

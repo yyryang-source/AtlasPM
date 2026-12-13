@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from atlaspm.engine.contracts import timestamp
+from atlaspm.testing_fixtures import cash_entry
 from atlaspm.framework.trained_cycle import run_trained_fixture
 from atlaspm.research.training_artifacts import ModelArtifacts, predict_snapshot
 from atlaspm.research.training_registry import FLAGS, load
@@ -85,6 +86,59 @@ class TrainedCycleTests(unittest.TestCase):
         self.assertEqual(original[-1],1)
         with self.assertRaisesRegex(ValueError,"PAPER_FEEDBACK_ALREADY_FINALIZED"):
             self.run_cycle(exit_price_fraction=.9)
+
+    def test_all_cash_research_to_open_and_matured_feedback(self):
+        self.payload=cash_entry()
+        before=deepcopy(self.payload)
+        out=self.run_cycle()
+        self.assertEqual(out["decision"],"SYNTHETIC_TRAINED_EVENT_TO_FEEDBACK_COMPLETE")
+        self.assertEqual(self.payload,before)
+        portfolio=out["cycle"]["entry"]["portfolio"]
+        self.assertEqual(portfolio["institutional_ledger"]["accounts"][0]["positions"],[])
+        self.assertEqual({p["security_id"] for p in portfolio["paper_oms"]["account_replay"]["positions"]},
+                         {"SYN:AAA","SYN:BBB"})
+        self.assertEqual(out["cycle"]["exit_oms"]["account_replay"]["positions"],[])
+        self.assertEqual(out["learning"]["matured_portfolio_feedback"]["marks"],{"AAA":95.,"BBB":95.})
+        self.assertEqual(out["cycle_id"],self.run_cycle()["cycle_id"])
+        self.assertFalse(out["learning"]["automatic_retraining"])
+
+    def test_unheld_universe_requires_dated_identity_before_training(self):
+        for case in ("missing","overlap","stale","digest","extra"):
+            self.payload=cash_entry()
+            entries=self.payload["new_positions"]
+            if case=="missing":
+                entries.pop("BBB")
+            elif case=="overlap":
+                self.payload["account"]["positions"]=[{"symbol":"AAA","mark_price":100,"shares":1,"sector":"Technology"}]
+            elif case=="stale":
+                self.payload["as_of"]="2026-11-20T21:02:01Z"
+            elif case=="extra":
+                self.payload["market"]["symbols"].append("CCC")
+            else:
+                entries["AAA"]["mark_price"]=101
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                self.run_cycle()
+            self.assertFalse(self.db.exists())
+
+    def test_zero_inventory_partial_and_refused_cannot_finalize_feedback(self):
+        for fraction in (.5,0):
+            self.payload=cash_entry()
+            self.payload["paper"]["fill_fraction"]=fraction
+            out=self.run_cycle()
+            self.assertEqual(out["decision"],"TRAINED_CYCLE_EXIT_BLOCKED")
+            self.assertNotIn("learning",out)
+            positions=out["cycle"]["entry"]["portfolio"]["paper_oms"]["account_replay"]["positions"]
+            self.assertEqual([p["shares"] for p in positions],[60,60] if fraction else [])
+
+    def test_changed_entry_evidence_cannot_authorize_exit(self):
+        from atlaspm.framework.autonomous_cycle import complete_synthetic_exit
+        self.payload=cash_entry()
+        entry=self.run_cycle()["cycle"]["entry"]
+        entry["portfolio"]["paper_oms"]["account_replay"]["positions"][0]["entry_contract"]["mark_price"]=99
+        result=complete_synthetic_exit(self.payload,entry,events=[],marks={"AAA":95.,"BBB":95.},
+            exit_at=timestamp(self.payload["as_of"],"now")+timedelta(days=1),exit_reason="offline")
+        self.assertEqual(result["decision"],"EXIT_BLOCKED")
+        self.assertIn("EVIDENCE_MISMATCH",result["reason"])
 
     def test_independent_risk_veto_prevents_feedback_completion(self):
         self.payload["constraints"]["max_stress_loss_fraction"]=.01

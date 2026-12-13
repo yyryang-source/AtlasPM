@@ -11,7 +11,7 @@ from copy import deepcopy
 from datetime import timedelta
 from statistics import fmean
 
-from atlaspm.engine.autonomous_decision import portfolio_cycle
+from atlaspm.engine.autonomous_decision import portfolio_cycle, synthetic_equity_universe
 from atlaspm.engine.contracts import Account, finite, timestamp
 from atlaspm.framework.autonomous_cycle import complete_synthetic_exit
 from atlaspm.research.training_artifacts import ModelArtifacts, predict_snapshot
@@ -21,14 +21,14 @@ from atlaspm.research.training_paper_feedback import record_paper_feedback
 from atlaspm.research.training_registry import FLAGS, digest, local_path, register
 
 
-def _annual_panel(account, now, offset):
+def _annual_panel(observations, now, offset):
     """Disjoint historical fixture windows; features precede their labels."""
     sessions=[]
     for index in range(32):
         observed=now-timedelta(days=365*(offset+32-index))
         stamp=observed.isoformat()
         assets=[]
-        for number,holding in enumerate(account.holdings):
+        for number,holding in enumerate(observations):
             growth=.10+.01*(number%4)
             assets.append({"security_id":"SYN:"+holding.symbol,"source":"synthetic",
                 "observed_at":stamp,"available_at":stamp,
@@ -53,7 +53,8 @@ def run_trained_fixture(payload, *, registry_path, exit_price_fraction=.95):
         or any(k in payload and payload[k] is not v for k,v in {**EVENT_FLAGS,**FLAGS}.items())):
         raise ValueError("TRAINED_CYCLE_SYNTHETIC_SCOPE_REQUIRED")
     account=Account.from_payload(payload["account"])
-    if account.kind!="cash" or not account.account_id.startswith("SYN-") or not 2<=len(account.holdings)<=20:
+    observations=tuple(synthetic_equity_universe(payload,account).values())
+    if account.kind!="cash" or not account.account_id.startswith("SYN-") or not 2<=len(observations)<=20:
         raise ValueError("TRAINED_CYCLE_BOUNDED_SYNTHETIC_CASH_REQUIRED")
     fraction=finite(exit_price_fraction,"exit_price_fraction",minimum=.01)
     if fraction>2:
@@ -68,13 +69,13 @@ def run_trained_fixture(payload, *, registry_path, exit_price_fraction=.95):
             "security_id":"SYN:"+h.symbol,"source":"synthetic",
             "observed_at":now.isoformat(),"available_at":now.isoformat(),"close":h.price,
             "features":{"growth":.10+.01*(i%4),"cycle":0.}}
-            for i,h in enumerate(account.holdings)]}]}
+            for i,h in enumerate(observations)]}]}
     store=ModelArtifacts(path)
     rows=[]
     models=[]
     weights={}
     for offset in (1,34):
-        panel=_annual_panel(account,now,offset)
+        panel=_annual_panel(observations,now,offset)
         settings={"horizon":1,"minimum_train_sessions":8,"test_sessions":4,
                   "embargo_sessions":1,"models":["ridge"],"ridge_alpha":.1}
         fitted=train(panel,model_artifact_path=str(path),**settings)
@@ -110,7 +111,7 @@ def run_trained_fixture(payload, *, registry_path, exit_price_fraction=.95):
                     "historical residual envelope is not calibrated future uncertainty"],
                 "invalidation":["forecast horizon reached","independent risk veto"],"synthetic_fixture":True})
     liquidity={h.symbol:{"daily_dollar_volume":1e7,"spread_bps":2,
-                         "observed_at":now.isoformat(),"source":"synthetic"} for h in account.holdings}
+                         "observed_at":now.isoformat(),"source":"synthetic"} for h in observations}
     entry=portfolio_cycle(deepcopy(payload),rows,weights=weights,cost_fraction=.03,liquidity=liquidity)
     lineage=digest([m["training_dataset_sha256"] for m in models])
     base={**EVENT_FLAGS,**FLAGS,"dataset_sha256":lineage,"models":models,"research_rows":rows,
@@ -119,12 +120,15 @@ def run_trained_fixture(payload, *, registry_path, exit_price_fraction=.95):
     if entry["decision"]!="SYNTHETIC_ENTRY_REVIEW_COMPLETE":
         return {**base,"decision":"TRAINED_CYCLE_ENTRY_BLOCKED","entry":entry}
     end=now+timedelta(days=365)
-    marks={h.symbol:h.price*fraction for h in account.holdings}
+    marks={h.symbol:h.price*fraction for h in observations}
     closed=complete_synthetic_exit(payload,entry,events=models,marks=marks,exit_at=end,
                                   exit_reason="SYNTHETIC_FORECAST_HORIZON_REACHED",trained_model_used=True)
     if closed["decision"]!="SYNTHETIC_EVENT_TO_FLAT_COMPLETE":
         return {**base,"decision":"TRAINED_CYCLE_EXIT_BLOCKED","cycle":closed}
-    study=register(path,{"purpose":"synthetic_trained_cycle","horizon_days":365},
+    study_config={"purpose":"synthetic_trained_cycle","horizon_days":365}
+    if payload.get("new_positions"):
+        study_config["entry_evidence_sha256"]=digest(payload["new_positions"])
+    study=register(path,study_config,
         {**base,"status":"SYNTHETIC_TRAINED_CYCLE_INFERENCE","decision":entry["decision"]},kind="experiment")
     decision=register(path,{"as_of":now.isoformat(),"maturity_date":end.date().isoformat(),
         "research_run_id":study,"account_id":account.account_id,"annual_margin_rate":0.},

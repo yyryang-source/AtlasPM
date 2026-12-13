@@ -391,11 +391,45 @@ def offline_release(*, checkpoint="local_data/runs/offline_rc.continuous.json"):
         sum(row["overnight_pnl"]+row["intraday_pnl"]-row["trade_cost"] for row in replay["curve"]))<.01
     if paused():
         return result("PAUSED")
-    from atlaspm.testing_fixtures import load as load_fixture
+    from atlaspm.testing_fixtures import load as load_fixture, cash_entry
+    from atlaspm.framework.trained_cycle import run_trained_fixture
     single=run_fixture(load_fixture())
     checks["existing_oms_flat"]=single["decision"]=="SYNTHETIC_EVENT_TO_FLAT_COMPLETE"
     checks["existing_oms_attribution"]=single.get("attribution",{}).get("reconciled") is True
     with tempfile.TemporaryDirectory(prefix="offline-oms-",dir=root) as temp:
+        # Isolate the exercise from the operator's persistent model registry.
+        empty=cash_entry()
+        trained=run_trained_fixture(empty,registry_path=Path(temp)/"cash-entry.sqlite3")
+        passed=trained["decision"]=="SYNTHETIC_TRAINED_EVENT_TO_FEEDBACK_COMPLETE"
+        checks["trained_cash_entry"]=passed
+        if not passed:
+            return result("OFFLINE_FIXTURE_FAIL",trained_cycle_decision=trained["decision"])
+        cycle=trained["cycle"]
+        portfolio=cycle["entry"]["portfolio"]
+        entry_oms=portfolio["paper_oms"]
+        fills=list(entry_oms["fill_records"].values())
+        exit_oms=cycle["exit_oms"]
+        final=exit_oms["account_replay"]
+        expected={item["security_id"]:item["evidence_sha256"] for item in empty["new_positions"].values()}
+        checks["cash_entry_fill_evidence"]=(
+            not portfolio["institutional_ledger"]["accounts"][0]["positions"]
+            and {f.get("security_id"):f.get("entry_evidence_sha256") for f in fills}==expected
+            and all(f["action"]=="BUY_EQUITY" and f["quantity"]>0 for f in fills)
+            and all(portfolio["reconciliation_checks"].values()))
+        proposed=[r for r in entry_oms["execution_quote_risk_checks"] if r["phase"]=="PROPOSED_CHILD"]
+        checks["cash_entry_child_limits"]=len(proposed)==len(fills) and all(
+            not r["breaches"] and not r["entry_portfolio_risk"]["breaches"] for r in proposed)
+        checks["trained_exit_reconciled"]=(not final["positions"] and final["unsettled_receivable"]==0
+            and final["unsettled_payable"]==0 and cycle["attribution"]["reconciled"]
+            and all(verify_audit_chain(o["audit_events"],o["audit_root_sha256"]) for o in (entry_oms,exit_oms)))
+        learning_report=trained["learning"]
+        checks["trained_matured_feedback"]=(
+            {e["security_id"] for e in learning_report["prediction_errors"]}==set(expected)
+            and abs(learning_report["matured_portfolio_feedback"]["ending_equity"]-final["opening_net_liquidation"])<.01
+            and not learning_report["automatic_retraining"] and not learning_report["model_promoted"]
+            and not trained["broker_side_effects"])
+        if paused():
+            return result("PAUSED")
         journal_path=Path(temp)/"mixed.oms-fixture.json"
         partial=multiasset_fixture(checkpoint=journal_path,event_count=3)
         mixed=multiasset_fixture(checkpoint=journal_path)
@@ -452,6 +486,10 @@ def offline_release(*, checkpoint="local_data/runs/offline_rc.continuous.json"):
                       "flat_and_settled":sim["flat_and_settled"],"ending_equity":replay["curve"][-1]["equity"],
                       "total_cost":replay["total_cost"],"result_sha256":sim["result_sha256"]},
                   single_cycle_decision=single["decision"],learning=learning,settlement_fixture=settlement,
+                  trained_cash_cycle={"decision":trained["decision"],"opening_positions":0,"entry_fills":len(fills),
+                      "exit_orders":len(exit_oms["orders"]),"prediction_errors":len(learning_report["prediction_errors"]),
+                      "model_artifacts":[m["artifact_id"] for m in trained["models"]],
+                      "ephemeral_registry":True,"synthetic_fixture":True,"model_promoted":False},
                   joint_fixture={"coverage":joint["coverage"],"model_reports":joint["model_reports"],"model_outputs_are_fixtures":True},
                   work_counts={"queued_event_revisions":count,"joint_event_revisions":len(events),
                                "replay_sessions":sim["sessions"],"mixed_journal_events":mixed["events"]},

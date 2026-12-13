@@ -1,7 +1,9 @@
 """Research-only ranking and synthetic portfolio bridge; no broker imports."""
 from __future__ import annotations
 from copy import deepcopy
-from atlaspm.engine.contracts import finite, timestamp, Account
+from typing import NamedTuple
+from atlaspm.engine.contracts import finite, timestamp, Account, object_map
+from atlaspm.execution.equity_entry import validate_entry
 from atlaspm.research.financial_events import FLAGS
 from atlaspm.research.signal_fusion import fuse
 from atlaspm.research.research_contract import contract
@@ -195,8 +197,35 @@ def redacted_paper_portfolio_review(report):
             "portfolio_mark_eligible":False, "ready_for_institutional_risk_gate":False}
 
 
+class EquityObservation(NamedTuple):
+    """Price and classification only. An observation carries no inventory."""
+    symbol: str
+    sector: str
+    price: float
+
+
+def synthetic_equity_universe(payload, account):
+    """Require explicit identity and dated price evidence for every unheld name."""
+    if payload.get("mode") != "synthetic" or payload.get("synthetic_fixture") is not True:
+        raise ValueError("SYNTHETIC_SCOPE_REQUIRED")
+    entries = object_map(payload.get("new_positions", {}), "new_positions")
+    if len(account.holdings) + len(entries) > 20:
+        raise ValueError("BOUNDED_SYNTHETIC_UNIVERSE_REQUIRED")
+    universe = {h.symbol: EquityObservation(h.symbol, h.sector, h.price) for h in account.holdings}
+    for symbol, evidence in entries.items():
+        if symbol in universe:
+            raise ValueError("HELD_EQUITY_CANNOT_BE_REDEFINED")
+        item = validate_entry(evidence, identifier=symbol, as_of=payload["as_of"], max_age_seconds=120)
+        universe[symbol] = EquityObservation(symbol, item["sector"], item["mark_price"])
+    symbols = payload["market"]["symbols"]
+    if (not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols)
+            or len(symbols) != len(universe) or set(symbols) != set(universe)):
+        raise ValueError("UNIVERSE_COVERAGE_MISMATCH")
+    return universe
+
+
 def portfolio_cycle(payload, rows, *, weights, cost_fraction, liquidity, horizon_days=365):
-    """All-or-nothing synthetic held-equity rebalance. HOLD/NO_TRADE never
+    """All-or-nothing synthetic equity rebalance with explicit entry evidence. HOLD/NO_TRADE never
     gets converted to a zero target, and no unsupported asset gets an order.
     The existing portfolio engine owns target weights and exact-leg approvals.
     """
@@ -210,7 +239,8 @@ def portfolio_cycle(payload, rows, *, weights, cost_fraction, liquidity, horizon
         account=Account.from_payload(payload["account"])
         if not account.account_id.startswith("SYN-") or account.kind!="cash":
             return blocked("SYNTHETIC_CASH_ACCOUNT_REQUIRED")
-        if len(account.holdings)>20 or not isinstance(liquidity,dict):
+        universe=synthetic_equity_universe(payload,account)
+        if not isinstance(liquidity,dict):
             raise ValueError("BOUNDED_SYNTHETIC_UNIVERSE_REQUIRED")
         # Existing portfolio covariance/expected returns are annual; no
         # implicit scaling of a different forecast horizon.
@@ -220,7 +250,7 @@ def portfolio_cycle(payload, rows, *, weights, cost_fraction, liquidity, horizon
         decision=decide(rows,as_of=as_of,weights=weights,horizon_days=horizon_days,cost_fraction=cost_fraction)
         groups={g["security_id"]:g for g in decision["candidates"]}
         symbols=payload["market"]["symbols"]
-        if len(symbols)!=len(groups) or set(symbols)!={h.symbol for h in account.holdings} or set(liquidity)!=set(symbols):
+        if len(symbols)!=len(groups) or set(liquidity)!=set(symbols):
             return blocked("UNIVERSE_COVERAGE_MISMATCH",research=decision)
         if any(groups.get("SYN:"+s,{}).get("action")!="BUY" or groups["SYN:"+s]["asset_type"] not in {"stock","etf"} for s in symbols):
             return blocked("NO_COMPLETE_POSITIVE_HELD_EQUITY_SET",research=decision)
@@ -242,7 +272,7 @@ def portfolio_cycle(payload, rows, *, weights, cost_fraction, liquidity, horizon
                 raise ValueError("NO_NUMERIC_EVIDENCE")
             available=max(v["data_available_at"] for v in relevant)
             expires=min(v["contract"]["expires_at"] for v in relevant)
-            hold=next(h for h in account.holdings if h.symbol==symbol)
+            observation=universe[symbol]
             info=liquidity[symbol]
             if not isinstance(info,dict) or set(info)!={"daily_dollar_volume","spread_bps","observed_at","source"} or info["source"]!="synthetic":
                 raise ValueError("SYNTHETIC_LIQUIDITY_REQUIRED")
@@ -262,7 +292,7 @@ def portfolio_cycle(payload, rows, *, weights, cost_fraction, liquidity, horizon
             max_ticket=finite(payload["constraints"].get("max_single_order_fraction",1),"ticket",minimum=0)*account.net_liquidation
             if max_ticket>adv*.01 or spread>20:
                 raise ValueError("LIQUIDITY_CAP")
-            adapted["signals"].append({"symbol":symbol,"security_id":"SYN:"+symbol,"sector":hold.sector,
+            adapted["signals"].append({"symbol":symbol,"security_id":"SYN:"+symbol,"sector":observation.sector,
                 "identity_source":"synthetic","data_source":"synthetic","data_quality":"synthetic_test_only",
                 "research_eligible":True,"model_approved_for_training":False,
                 "generated_at":as_of,"available_at":as_of,"data_available_at":available,"expires_at":expires,
@@ -271,7 +301,7 @@ def portfolio_cycle(payload, rows, *, weights, cost_fraction, liquidity, horizon
             adapted["market"]["expected_returns"][symbol]=g["expected_return"]
             if use_lower:
                 adapted["market"]["expected_return_lower_bounds"][symbol]=g["lower_bound"]
-            plans.append({"symbol":symbol,"research_ids":g["research_ids"],"entry_mark":hold.price,
+            plans.append({"symbol":symbol,"research_ids":g["research_ids"],"entry_mark":observation.price,
                 "horizon_days":horizon_days,"invalidation":g["invalidation"],"estimated_round_trip_cost_fraction":cost_fraction,
                 "daily_dollar_volume":adv,"spread_bps":spread,"risk_budget":deepcopy(payload["constraints"]),
                 "target_weight":None,"independent_risk_approval":False})
