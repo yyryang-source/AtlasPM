@@ -12,7 +12,13 @@ import unittest
 
 from atlaspm.research import passive_fill as fill
 from atlaspm.research.training_registry import digest
-from tests.quant import test_order_algorithms as algorithms_fixture
+
+# Release discovery adds tests/ to sys.path, while targeted unittest runs
+# import tests.research as a package from the checkout root.
+if __package__ == "research":
+    from quant import test_order_algorithms as algorithms_fixture
+else:
+    from tests.quant import test_order_algorithms as algorithms_fixture
 
 
 def fixture():
