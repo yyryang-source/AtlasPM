@@ -166,8 +166,8 @@ class MultiassetBudgetTests(unittest.TestCase):
         config["scenarios"][0]["name"] = "SECRET_SCENARIO_456"
         result = analyze_multiasset_risk_budget(self.upstream, config)
         text = json.dumps(redacted_multiasset_summary(result, "local_data/budget.json"))
-        for private in ("SECRET_ACCOUNT_123", "SECRET_SCENARIO_456", "123950", "49950"):
-            self.assertNotIn(private, text)
+        for marker in (config["assets"][0]["id"], config["scenarios"][0]["name"], "123950", "49950"):
+            self.assertNotIn(marker, text)
 
 
 if __name__ == "__main__":
