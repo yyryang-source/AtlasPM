@@ -44,6 +44,8 @@ def routes():
         "backtest": {"implementation": "independently_reviewed_cash_replay_or_explicit_synthetic_or_exploratory",
                      "gate": "signed_exact_backtest_scope_request", "default_formal_backtest_admission": False},
         "paper": {"implementation": "synthetic_full_cycle_or_read_only_ibkr_runtime", "order_submission": False},
+        "observe": {"implementation": "sample_resident_process_and_queue", "network": False},
+        "metrics": {"implementation": "observed_nyse_sessions_and_service_latency", "network": False},
         "certify-data": {"implementation": "verify_current_signed_training_or_replay_scope", "network": False},
         "backup": {"implementation": "verified_local_store_snapshot", "network": False},
         "verify-backup": {"implementation": "bounded_integrity_verification", "network": False},

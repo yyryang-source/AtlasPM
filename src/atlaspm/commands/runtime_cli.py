@@ -186,7 +186,7 @@ def _paper(args, config):
 def _validate_options(args):
     scopes = {"file": ACTIONS | {"research", "train", "backtest", "paper", "preflight"}, "synthetic": {"train", "backtest", "paper"},
               "exploratory": {"backtest"}, "request_id": {"train", "backtest"}, "as_of": {"research"},
-              "dedicated_session": {"paper"}, "cycles": {"monitor", "paper"}, "interval": {"monitor", "paper"}}
+              "dedicated_session": {"paper"}, "cycles": {"monitor", "paper", "observe"}, "interval": {"monitor", "paper", "observe"}}
     for key, actions in scopes.items():
         value = getattr(args, key, None)
         specified = value is not None and value is not False
@@ -242,6 +242,12 @@ def run(args):
         return _output({**report, "status": args.action.upper(), "exit_code": 0}, args)
     if args.action == "status":
         return _output(runtime.status(), args)
+    if args.action in {"observe", "metrics"}:
+        from atlaspm.monitoring import service_metrics
+        if args.action == "metrics":
+            return _output(service_metrics.report(), args)
+        return _output(service_metrics.observe(cycles=1 if args.cycles is None else args.cycles,
+                                              interval=30 if args.interval is None else args.interval), args)
     if args.action in ACTIONS:
         from atlaspm.framework import operations
         if args.env_file:
