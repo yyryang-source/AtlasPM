@@ -1,0 +1,32 @@
+services:
+  worker:
+    image: ${ATLASPM_IMAGE:?set immutable local release image}
+    pull_policy: never
+    restart: on-failure:5
+    init: true
+    stop_grace_period: 45s
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    network_mode: none
+    cpus: 2
+    mem_limit: 1400m
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=96m,mode=1777
+    volumes:
+      - state:/state/local_data
+    healthcheck:
+      test: ["CMD", "python", "/opt/app/health.py"]
+      interval: 10s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 8m
+        max-file: "4"
+volumes:
+  state: {}

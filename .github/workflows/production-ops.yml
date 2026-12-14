@@ -1,0 +1,41 @@
+name: Isolated deployment and operations
+
+on:
+  push:
+    branches: [integration/production-v1, main]
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "src/atlaspm/framework/**"
+      - ".github/workflows/production-ops.yml"
+      - "uv.lock"
+      - "pyproject.toml"
+      - ".dockerignore"
+
+permissions:
+  contents: read
+
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build pinned CPU runtime and inspect a persistent isolated volume
+        run: |
+          python3 deploy/manage.py install --name ci
+          python3 deploy/manage.py start --name ci
+          python3 deploy/manage.py status --name ci | jq -e '.status=="RUNNING" and .heartbeat.resident and (.live_execution_enabled|not)'
+          python3 deploy/manage.py pause --name ci
+          python3 deploy/manage.py status --name ci | jq -e '.queue.operator_paused'
+          python3 deploy/manage.py resume --name ci
+          python3 deploy/manage.py stop --name ci
+          python3 deploy/manage.py status --name ci | jq -e '.status=="STOPPED" and .queue.operator_paused'
+      - name: Prove restart needs explicit resume
+        run: |
+          python3 deploy/manage.py resume --name ci
+          python3 deploy/manage.py start --name ci
+          python3 deploy/manage.py status --name ci | jq -e '.status=="RUNNING" and .audit.entries>=4'
+          python3 deploy/manage.py stop --name ci
