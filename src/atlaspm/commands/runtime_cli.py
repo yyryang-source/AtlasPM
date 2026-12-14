@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from atlaspm.framework import configuration
+from atlaspm.framework.operations import ACTIONS
 
 COMMANDS = {"system"}
 
@@ -183,7 +184,7 @@ def _paper(args, config):
 
 
 def _validate_options(args):
-    scopes = {"file": {"research", "train", "backtest", "paper"}, "synthetic": {"train", "backtest", "paper"},
+    scopes = {"file": ACTIONS | {"research", "train", "backtest", "paper", "preflight"}, "synthetic": {"train", "backtest", "paper"},
               "exploratory": {"backtest"}, "request_id": {"train", "backtest"}, "as_of": {"research"},
               "dedicated_session": {"paper"}, "cycles": {"monitor", "paper"}, "interval": {"monitor", "paper"}}
     for key, actions in scopes.items():
@@ -200,6 +201,9 @@ def _validate_options(args):
         local_path(args.registry)
     if args.output:
         from atlaspm.data.market_db import private_path
+        if args.action in ACTIONS | {"preflight"} or private_path(args.output).is_relative_to(
+                private_path(Path("local_data/runs/system"))):
+            raise ValueError("SYSTEM_RESERVED_OUTPUT")
         if private_path(args.output).suffix != ".json":
             raise ValueError("SYSTEM_REPORT_JSON_PATH_REQUIRED")
         if args.file is not None and private_path(args.output) == private_path(args.file):
@@ -221,16 +225,28 @@ def run(args):
     from atlaspm.framework import system_runtime as runtime
     from atlaspm.framework.orchestrator import set_control, offline_release
     _validate_options(args)
-    if args.allow_network and args.action not in {"monitor", "data-sync", "paper"}:
+    if args.allow_network and args.action not in {"monitor", "start", "data-sync", "paper"}:
         raise ValueError("Network opt-in requires monitor, data-sync or read-only Paper")
-    if args.allow_local_ai and args.action != "monitor":
+    if args.allow_local_ai and args.action not in {"monitor", "start"}:
         raise ValueError("Local AI opt-in requires monitor")
     if args.action == "setup":
         return _output(runtime.setup(args.config), args)
-    if args.action in {"stop", "takeover", "resume"}:
-        return _output({**set_control(args.action), "status": args.action.upper(), "exit_code": 0}, args)
+    if args.action in {"stop", "takeover", "pause", "resume"}:
+        from atlaspm.framework.operations import _audit
+        from atlaspm.research.training_registry import digest
+        action = "takeover" if args.action == "pause" else args.action
+        if action == "resume":
+            _audit(action, digest(action), "REQUESTED")
+        report = set_control(action)
+        _audit(args.action, digest(action), "APPLIED")
+        return _output({**report, "status": args.action.upper(), "exit_code": 0}, args)
     if args.action == "status":
         return _output(runtime.status(), args)
+    if args.action in ACTIONS:
+        from atlaspm.framework import operations
+        if args.env_file:
+            raise ValueError("OPERATION_USES_SERVICE_ENVIRONMENT_ONLY")
+        return operations.run(args.action, _read(args.file), registry=args.registry, config_path=args.config)
     config = configuration.load(args.config)
     for option, field in (("cycles", "cycles"), ("interval", "interval_seconds")):
         if getattr(args, option, None) is not None:
@@ -241,6 +257,9 @@ def run(args):
         if private_path(args.output) == private_path(Path(config["paths"]["checkpoint"])):
             raise ValueError("SYSTEM_REPORT_CANNOT_OVERWRITE_CHECKPOINT")
     with configuration.environment(config, env_file=args.env_file):
+        if args.action == "preflight":
+            from atlaspm.framework.release_control import preflight
+            return preflight(config, Path(args.config), _read(args.file) if args.file else None)
         if args.action == "doctor":
             return _output(runtime.doctor(config), args)
         if args.action == "recover":
@@ -265,7 +284,9 @@ def run(args):
             config["sources"]["queue"] = False
             config["local_ai"]["enabled"] = False
             report = runtime.monitor(config, allow_network=args.allow_network)
-        else:
-            report = runtime.monitor(config, allow_network=args.allow_network,
+        elif args.action in {"start", "monitor"}:
+            report = runtime.monitor(config, continuous=args.action == "start", allow_network=args.allow_network,
                                      allow_local_ai=args.allow_local_ai)
+        else:
+            raise ValueError("UNHANDLED_RUNTIME_ACTION")
         return _output(report, args)

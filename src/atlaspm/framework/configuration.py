@@ -187,7 +187,7 @@ def read_environment(path):
         key, value = key.strip(), value.strip()
         if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,99}", key) or key in result:
             raise ValueError("ENV_INVALID_OR_DUPLICATE_KEY")
-        if key not in credential_keys and not key.startswith("ATLASPM_"):
+        if key.startswith("ATLASPM_RELEASE_") or (key not in credential_keys and not key.startswith("ATLASPM_")):
             raise ValueError("ENV_KEY_NOT_ALLOWED")
         if value.startswith(("'", '"')):
             if len(value) < 2 or value[-1] != value[0]:

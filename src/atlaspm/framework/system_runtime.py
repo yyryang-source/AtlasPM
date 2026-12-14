@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import UTC, datetime
+from itertools import count
 import importlib.util
 import json
 import logging
@@ -43,6 +44,16 @@ def routes():
         "backtest": {"implementation": "independently_reviewed_cash_replay_or_explicit_synthetic_or_exploratory",
                      "gate": "signed_exact_backtest_scope_request", "default_formal_backtest_admission": False},
         "paper": {"implementation": "synthetic_full_cycle_or_read_only_ibkr_runtime", "order_submission": False},
+        "certify-data": {"implementation": "verify_current_signed_training_or_replay_scope", "network": False},
+        "backup": {"implementation": "verified_local_store_snapshot", "network": False},
+        "verify-backup": {"implementation": "bounded_integrity_verification", "network": False},
+        "restore": {"implementation": "isolated_restore_only", "network": False},
+        "approve": {"implementation": "verify_external_operations_signature", "network": False},
+        "deploy": {"implementation": "activate_signed_paused_runtime_configuration", "network": False},
+        "rollback": {"implementation": "restore_signed_archived_configuration", "network": False},
+        "preflight": {"implementation": "inspect_release_and_approval_bindings", "network": False},
+        "pause": {"implementation": "existing_operator_control", "network": False},
+        "start": {"implementation": "foreground_resident_research_worker", "order_submission": False},
         "monitor": {"implementation": "bounded_research_supervisor", "order_submission": False},
         "offline": {"implementation": "packaged_synthetic_lifecycle_acceptance", "network": False},
         "status": {"implementation": "heartbeat_and_queue_health", "network": False},
@@ -155,6 +166,17 @@ def doctor(config):
             row.update(mode="LICENSED_FILE_DELIVERY", delivery_adapter=delivery[row["provider"]],
                        effective_status="AUTHORIZED_DELIVERY_CONFIGURATION_REQUIRED",
                        ready_for_manual_attempt=False)
+    for row in providers:
+        mode = row["mode"]
+        delivery_only = mode == "LICENSED_FILE_DELIVERY"
+        pending = mode == "BLOCKED_WIRE_SPEC_OR_ENTITLEMENT"
+        row.update(wire_status="SPEC_OR_ENTITLEMENT_REQUIRED" if delivery_only or pending else
+                   "LOCAL_SESSION_OR_ARCHIVE" if mode == "LOCAL_SESSION_OR_ARCHIVE" else "ADAPTER_IMPLEMENTED",
+                   credential_status={True: "CONFIGURED", False: "MISSING", None: "SESSION_OR_NOT_APPLICABLE"}[
+                       row.get("credential_configured")],
+                   data_rights_status="OPERATOR_ATTESTED" if row.get("rights_attested") else
+                   "REVIEW_REQUIRED" if delivery_only or pending or row.get("rights_attested") is False else
+                   "NOT_VERIFIED", connection_status="NOT_CERTIFIED")
     database = _database_health(DB_PATH)
     blockers = []
     if database["status"] != "LOCAL_INTEGRITY_PASS":
@@ -178,7 +200,8 @@ def doctor(config):
 
 def status():
     from atlaspm.framework.runtime_health import health
-    result = {**FLAGS, "status": "NOT_STARTED", "exit_code": 0, "queue": health(),
+    from atlaspm.framework.operations import audit_summary
+    result = {**FLAGS, "audit": audit_summary(), "status": "NOT_STARTED", "exit_code": 0, "queue": health(),
               "routes": routes(),
               "heartbeat_is_process_liveness_proof": False}
     p = private_path(HEARTBEAT)
@@ -288,7 +311,7 @@ def _tasks(config):
 
 
 def monitor(config, *, allow_network=False, allow_local_ai=False, clock=time.monotonic,
-            sleep=time.sleep, tasks=None, resource_check=_resources):
+            sleep=time.sleep, tasks=None, resource_check=_resources, continuous=False):
     config = configuration.validate(config)
     network = any(config["sources"][k] for k in ("sec", "fed", "documents")) or any(
         config["research"][k] for k in ("treasury", "options", "fred_series", "credit_requests", "fundamental_universe"))
@@ -311,9 +334,10 @@ def monitor(config, *, allow_network=False, allow_local_ai=False, clock=time.mon
         state, completed, resources = "RUNNING", 0, {}
 
         def record():
+            resources["process_cpu_seconds"] = time.process_time()
             report = {**FLAGS, "status": state, "run_id": run_id, "pid": os.getpid(),
                       "updated_at": datetime.now(UTC).isoformat(), "cycles_completed": completed,
-                      "services": reports, "resources": resources, "max_concurrency": 1,
+                      "services": reports, "resources": resources, "resident": continuous, "max_concurrency": 1,
                       "network_enabled": network, "local_ai_enabled": config["local_ai"]["enabled"],
                       "resource_limit_scope": "between_calls_not_os_enforced"}
             _atomic_write(private_path(HEARTBEAT), lambda h: h.write(json.dumps(report, allow_nan=False).encode()))
@@ -321,8 +345,22 @@ def monitor(config, *, allow_network=False, allow_local_ai=False, clock=time.mon
             return report
 
         try:
-            for iteration in range(config["runtime"]["cycles"]):
+            iterations = count() if continuous else range(config["runtime"]["cycles"])
+            for iteration in iterations:
+                if continuous:
+                    control = event_queue._read_state(event_queue.PATH).get(event_queue.CONTROL_KEY, {})
+                    if control.get("stopped"):
+                        state = "STOPPED"
+                        break
+                    if control.get("manual_takeover"):
+                        state = "PAUSED"
+                        record()
+                        sleep(min(5, config["runtime"]["interval_seconds"]))
+                        continue
+                    state = "RUNNING"
                 if _paused():
+                    if continuous:
+                        continue
                     state = "PAUSED"
                     break
                 resources = resource_check(config)
@@ -332,6 +370,8 @@ def monitor(config, *, allow_network=False, allow_local_ai=False, clock=time.mon
                         break
                     if clock() < due[name]:
                         continue
+                    started = time.perf_counter_ns()
+                    attempts = reports.get(name, {}).get("attempts", 0) + 1
                     try:
                         response = call()
                         if not isinstance(response, dict):
@@ -351,15 +391,25 @@ def monitor(config, *, allow_network=False, allow_local_ai=False, clock=time.mon
                         failures[name] = 0
                         due[name] = clock() + interval
                         reports[name] = {"status": outcome, "consecutive_failures": 0}
+                    reports[name].update(attempts=attempts, latency_ms=(time.perf_counter_ns() - started) / 1e6,
+                                         finished_at=datetime.now(UTC).isoformat())
                     resources = resource_check(config)
                     record()
-                completed = iteration + 1
                 if state == "PAUSED":
+                    if continuous:
+                        continue
                     break
-                if iteration + 1 < config["runtime"]["cycles"]:
+                completed += 1
+                if continuous:
+                    record()
+                if continuous or iteration + 1 < config["runtime"]["cycles"]:
                     until = clock() + config["runtime"]["interval_seconds"]
+                    next_pulse = clock() + 30
                     while clock() < until and not _paused():
-                        sleep(min(1., until - clock()))
+                        sleep(max(0., min(1., until - clock())))
+                        if continuous and clock() >= next_pulse:
+                            record()
+                            next_pulse = clock() + 30
             if state == "RUNNING":
                 state = "DEGRADED" if any(failures.values()) else "COMPLETED"
         except KeyboardInterrupt:

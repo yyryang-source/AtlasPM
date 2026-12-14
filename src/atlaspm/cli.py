@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import sqlite3
 
 from atlaspm.commands import broker_cli, quant_cli, selection_cli, portfolio_engine_cli, framework_cli, runtime_cli
 from atlaspm.data import market_db
@@ -66,7 +67,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in runtime_cli.COMMANDS:
             return report.get("exit_code", 0)
         return 0
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, ImportError, OverflowError) as exc:
+        if args.command == "system":
+            import re
+            reason = str(exc) if isinstance(exc, ValueError) and re.fullmatch("[A-Z][A-Z0-9_]{2,95}", str(exc)) else type(exc).__name__
+            print(json.dumps({"status": "SYSTEM_ACTION_FAILED", "action": args.action,
+                              "error": reason, "message": "AtlasPM error: " + reason,
+                              "live_execution_enabled": False, "exit_code": 2}), file=sys.stderr)
+            return 2
         print(f"AtlasPM error: {exc}", file=sys.stderr)
         return 2
 
