@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import timedelta
 from atlaspm.engine.contracts import Account,timestamp,finite
-from atlaspm.engine.autonomous_decision import portfolio_cycle
+from atlaspm.engine.autonomous_decision import portfolio_cycle, synthetic_equity_universe
 from atlaspm.engine.unified import _build_paper_inputs
 from atlaspm.execution.institutional_batch import propose_multi_asset_batch
 from atlaspm.execution.paper_oms import replay_paper_orders
@@ -46,7 +46,11 @@ def run_fixture(payload):
     rows=[]
     events=[]
     liquidity={}
-    for h in account.holdings:
+    try:
+        universe=synthetic_equity_universe(payload,account)
+    except (ValueError,TypeError,KeyError,OverflowError) as exc:
+        return {**FLAGS,"decision":"ENTRY_BLOCKED","reason":str(exc)}
+    for h in universe.values():
         # Two fixed synthetic inputs, not genuine trained model predictions.
         for model,value in (("fixture_technical",.12),("fixture_fundamental",.10)):
             event={"mode":"synthetic","security_id":"SYN:"+h.symbol,"kind":model,
@@ -67,14 +71,47 @@ def run_fixture(payload):
                           cost_fraction=.03,liquidity=liquidity)
     if entry["decision"]!="SYNTHETIC_ENTRY_REVIEW_COMPLETE":
         return {**FLAGS,"decision":"ENTRY_BLOCKED","entry":entry}
+    return complete_synthetic_exit(payload, entry, events=events,
+        marks={h.symbol:h.price*.95 for h in universe.values()},
+        exit_at=now+timedelta(days=3), exit_reason="FIXTURE_STOP_5_PERCENT")
+
+
+def complete_synthetic_exit(payload, entry, *, events, marks, exit_at,
+                            exit_reason, trained_model_used=False):
+    """Reuse the existing independent sell-only preflight, OMS and attribution.
+
+    The caller supplies an already completed synthetic entry and explicit later
+    marks; no broker or external service is used. This internal fixture helper
+    requires the upstream entry to have passed its existing gates.
+    """
+    if (payload.get("mode")!="synthetic" or payload.get("synthetic_fixture") is not True
+        or any(k in payload and payload[k] is not v for k,v in FLAGS.items())
+        or entry.get("decision")!="SYNTHETIC_ENTRY_REVIEW_COMPLETE"
+        or entry.get("live_execution_enabled") is not False
+        or entry.get("broker_order_submission_enabled") is not False
+        or type(trained_model_used) is not bool):
+        raise ValueError("SYNTHETIC_COMPLETED_ENTRY_REQUIRED")
+    account=Account.from_payload(payload["account"])
+    if account.kind!="cash" or not account.account_id.startswith("SYN-"):
+        raise ValueError("FIXTURE_ACCOUNT_REQUIRED")
+    now=timestamp(payload["as_of"],"as_of")
+    exit_at=timestamp(exit_at.isoformat(),"exit_at")
+    universe=synthetic_equity_universe(payload,account)
+    if exit_at<=now or set(marks)!=set(universe):
+        raise ValueError("INVALID_EXIT_TIME_OR_MARK_COVERAGE")
+    marks={s:finite(value,"exit_mark",minimum=.000001) for s,value in marks.items()}
     oms=entry["portfolio"]["paper_oms"]
     snapshot=oms["account_replay"]
     if any(o["status"]!="FILLED" for o in oms["orders"]) or snapshot["unsettled_receivable"] or snapshot["unsettled_payable"]:
         return {**FLAGS,"decision":"ENTRY_NOT_FULLY_FILLED_OR_SETTLED","entry":entry}
-    # Fixed next-session synthetic mark shock triggers an independent exit.
-    marks={h.symbol:h.price*.95 for h in account.holdings}
-    sectors={h.symbol:h.sector for h in account.holdings}
+    sectors={h.symbol:h.sector for h in universe.values()}
     try:
+        for row in snapshot["positions"]:
+            symbol=row["identifier"]
+            if symbol in payload.get("new_positions", {}) and (
+                    row.get("entry_contract")!=payload["new_positions"][symbol]
+                    or row.get("security_id")!="SYN:"+symbol or row.get("sector")!=sectors[symbol]):
+                raise ValueError("EXIT_POSITION_ENTRY_EVIDENCE_MISMATCH")
         positions=_exit_positions(snapshot,marks,sectors)
         exit_account=Account.from_payload({"account_id":account.account_id,"account_type":"cash",
                         "settled_cash":snapshot["settled_cash"],"margin_debt":0,"positions":positions})
@@ -82,7 +119,6 @@ def run_fixture(payload):
         return {**FLAGS,"decision":"EXIT_BLOCKED","reason":str(exc),"entry":entry}
     if not positions:
         return {**FLAGS,"decision":"NO_POSITION_TO_MONITOR","entry":entry}
-    exit_at=now+timedelta(days=3)
     symbols=[p["symbol"] for p in positions]
     constraints=deepcopy(payload["constraints"])
     paper=deepcopy(payload["paper"])
@@ -115,10 +151,10 @@ def run_fixture(payload):
         if abs(pnl-(mark_pnl-entry_cost-exit_cost))>.01:
             raise ValueError("ATTRIBUTION_RECONCILIATION_FAILED")
         return {**FLAGS,"decision":"SYNTHETIC_EVENT_TO_FLAT_COMPLETE","events":events,
-                "entry":entry,"monitor":{"reason":"FIXTURE_STOP_5_PERCENT","marks":marks},
+                "entry":entry,"monitor":{"reason":exit_reason,"marks":marks},
                 "exit_risk":approval,"exit_oms":closed,"attribution":{"mark_pnl":mark_pnl,
                 "entry_cost":entry_cost,"exit_cost":exit_cost,"net_pnl":pnl,"reconciled":True},
-                "trained_model_used":False,"broker_side_effects":False}
+                "trained_model_used":trained_model_used,"broker_side_effects":False}
     except (ValueError,TypeError,KeyError,OverflowError) as exc:
         return {**FLAGS,"decision":"EXIT_BLOCKED","reason":str(exc),"entry":entry}
 
@@ -129,11 +165,9 @@ def multiasset_fixture(*, checkpoint, event_count=None, scenario="normal"):
     Fixed packaged basket only. Reuses exact-leg independent preflight and
     OMS; not a real account recovery API or a second order system.
     """
-    import json
-    from pathlib import Path
+    from atlaspm.testing_fixtures import load as load_fixture
     from atlaspm.research.event_queue import _transaction
-    root=Path(__file__).resolve().parents[3]/"examples"
-    ledger,plan,journal=[json.loads((root/name).read_text(encoding="utf-8"))
+    ledger,plan,journal=[load_fixture(name)
         for name in ("institutional_batch_ledger.json","institutional_batch_plan.json","paper_oms_events.json")]
     all_events=journal["events"]
     if scenario in {"cancel","unknown"}:
@@ -241,12 +275,17 @@ def main():
     import argparse,json
     from pathlib import Path
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture",default="examples/unified_portfolio_synthetic.json")
+    parser.add_argument("--fixture",help="Explicit synthetic JSON; defaults to packaged acceptance data")
     args=parser.parse_args()
-    path=Path(args.fixture)
-    if path.stat().st_size>1024*1024:
-        raise ValueError("FIXTURE_SIZE_LIMIT")
-    result=run_fixture(json.loads(path.read_text(encoding="utf-8")))
+    if args.fixture:
+        path=Path(args.fixture)
+        if path.stat().st_size>1024*1024:
+            raise ValueError("FIXTURE_SIZE_LIMIT")
+        payload=json.loads(path.read_text(encoding="utf-8"))
+    else:
+        from atlaspm.testing_fixtures import load
+        payload=load()
+    result=run_fixture(payload)
     print(json.dumps({"decision":result["decision"],"attribution":result.get("attribution"),
                       "reason":result.get("reason"),**FLAGS},indent=2))
     return 0 if result["decision"]=="SYNTHETIC_EVENT_TO_FLAT_COMPLETE" else 1

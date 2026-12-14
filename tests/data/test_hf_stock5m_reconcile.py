@@ -12,7 +12,7 @@ from atlaspm.data import hf_stock5m, hf_stock5m_reconcile
 
 try:
     import duckdb
-    import pandas_market_calendars
+    import pandas_market_calendars as pandas_market_calendars
 except ImportError:
     duckdb = None
 

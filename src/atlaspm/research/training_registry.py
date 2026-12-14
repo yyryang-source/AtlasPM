@@ -46,7 +46,7 @@ def _connect(path):
     return con
 
 
-def register(path, config, report, *, kind="training"):
+def register(path, config, report, *, kind="training", _transaction_guard=None):
     validate_flags(report)
     if kind not in {"training","experiment"}:
         raise ValueError("INVALID_REGISTRY_KIND")
@@ -58,6 +58,9 @@ def register(path, config, report, *, kind="training"):
     report_hash=digest(report)
     run_id=digest({"kind":kind,"config":config,"report_sha256":report_hash})
     with closing(_connect(path)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if _transaction_guard is not None:
+            _transaction_guard(con)
         con.execute("""INSERT OR IGNORE INTO research_runs VALUES (?,?,?,?,?,?)""",
                     (run_id,datetime.now(timezone.utc).isoformat(),kind,
                      canonical(config),canonical(report),report_hash))

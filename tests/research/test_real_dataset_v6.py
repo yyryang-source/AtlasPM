@@ -1,5 +1,4 @@
 """V6 research sample registry and exact-session label tests."""
-from datetime import date
 import json
 import os
 from pathlib import Path

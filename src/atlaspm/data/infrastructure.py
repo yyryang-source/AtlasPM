@@ -21,6 +21,8 @@ import os
 # Existing designated adapters are the source of truth for data processing.
 # This inventory only exposes their route and known limitations.
 ROUTES = (
+    ("trade_ticks", "atlaspm.data.microstructure", "LICENSED_LOCAL_DELIVERY_NOT_LIVE_WIRE"),
+    ("depth_events", "atlaspm.data.microstructure", "LICENSED_LOCAL_DELIVERY_NOT_LIVE_WIRE"),
     ("equity_realtime","atlaspm.execution.ibkr_market_data","IBKR_L1_EXPLICIT_SESSION"),
     ("macro","atlaspm.data.fred_observations","FRED_DATE_VINTAGE_EXPLICIT_REQUEST"),
     ("issuer_news","atlaspm.research.news_intelligence","LICENSED_METADATA_IMPORT"),
@@ -43,7 +45,7 @@ def _sqlite_inventory(path):
             con.execute("PRAGMA query_only=ON")
             con.execute("BEGIN")
             names={r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            expected={s.relation for s in unified.CATALOG.values() if s.store=="sqlite"}
+            expected={s.relation for s in unified.CATALOG.values() if s.store in {"sqlite", "sqlite_delivery"}}
             expected.update(t for t,_ in unified.REFERENCE_CATALOG.values())
             for name in sorted(expected & names):
                 # All identifiers originate in the fixed internal catalog.
@@ -58,7 +60,7 @@ def inspect(*, database=DB_PATH, gateway=None):
     state,tables=_sqlite_inventory(path)
     rows=[]
     for name,s in sorted(unified.CATALOG.items()):
-        if s.store=="sqlite":
+        if s.store in {"sqlite", "sqlite_delivery"}:
             fields=set(s.keys+s.fields+("source",))
             if s.timeframe:
                 fields.add("timeframe")
@@ -66,7 +68,7 @@ def inspect(*, database=DB_PATH, gateway=None):
         else:
             status="PARTITION_SCOPE_REQUIRES_EXPLICIT_READ"
         rows.append({"dataset":name,"store":s.store,"relation":s.relation,
-                     "access":"date_range_batches","status":status,
+                     "access":"exact_stream_incremental_receipt_cutoff" if s.store=="sqlite_delivery" else "date_range_batches","status":status,
                      "coverage_verified":False,"point_in_time_verified":False})
     for name,(table,fields) in sorted(unified.REFERENCE_CATALOG.items()):
         rows.append({"dataset":name,"store":"sqlite","relation":table,

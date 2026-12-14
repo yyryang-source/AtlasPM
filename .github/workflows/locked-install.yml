@@ -1,0 +1,50 @@
+name: Locked cross-platform installation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: All extras (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        python: ['3.12', '3.13', '3.14']
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      HF_HUB_OFFLINE: '1'
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the pinned lock tool (not a production dependency)
+        run: python -m pip install uv==0.13.12
+      - name: Install native OpenMP runtime for macOS LightGBM
+        if: runner.os == 'macOS'
+        run: brew list libomp || brew install libomp
+      - name: Refuse stale lock metadata
+        run: uv lock --check
+      - name: Install all extras from the universal lock
+        run: uv sync --locked --all-extras --no-editable --python ${{ matrix.python }}
+      - name: Check installed dependency consistency
+        run: uv pip check
+      - name: Regression checks for release artifact integrity and portable sources
+        run: uv run --no-sync python -m unittest tests.interfaces.test_dependency_lock -v
+      - name: Verify artifacts and run the installed offline CLI outside the checkout
+        run: uv run --no-sync python scripts/maintenance/verify_locked_install.py
+      - name: Exercise actual ML and sequence models with locked dependencies
+        run: uv run --no-sync python -W error::ResourceWarning -m unittest tests.research.test_training_models tests.research.test_training_sequence_ensemble tests.research.test_training_parquet tests.interfaces.test_system_routes -v
+      - name: Confirm lock is unchanged
+        run: git diff --exit-code -- pyproject.toml uv.lock

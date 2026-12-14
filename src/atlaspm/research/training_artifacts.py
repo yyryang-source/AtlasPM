@@ -64,7 +64,7 @@ class ModelArtifacts:
                 for key in keys]
 
 
-def predict_snapshot(record,payload,*,batch_size=128):
+def predict_snapshot(record,payload,*,batch_size=128,_reviewed_context=None):
     """Reproduce predictions on observed synthetic feature windows; no labels read."""
     import numpy as np
     validate_flags(record)
@@ -72,14 +72,21 @@ def predict_snapshot(record,payload,*,batch_size=128):
         raise ValueError("UNSUPPORTED_MODEL_ARTIFACT")
     if type(batch_size) is not int or not 1<=batch_size<=8192:
         raise ValueError("INVALID_ARTIFACT_BATCH_SIZE")
+    if record.get("admission_request_id") is not None:
+        from atlaspm.research.reviewed_training import ReviewedContext
+        if type(_reviewed_context) is not ReviewedContext or record["admission_request_id"]!=_reviewed_context.request_id:
+            raise ValueError("REVIEWED_ARTIFACT_REQUIRES_ACTIVE_DATA_ADMISSION")
+        _reviewed_context.verify_payload(payload)
+    elif _reviewed_context is not None:
+        raise ValueError("SYNTHETIC_ARTIFACT_CANNOT_INFER_REVIEWED_DATA")
     name=record["model"]
     length=record["sequence_length"]
-    names=validate_panel_metadata(payload,record["horizon"],length)
+    names=validate_panel_metadata(payload,record["horizon"],length,_reviewed_context=_reviewed_context)
     if names!=record["feature_names"]:
         raise ValueError("ARTIFACT_FEATURE_ORDER_MISMATCH")
     if version("numpy")!=record["dependencies"]["numpy"]:
         raise ValueError("ARTIFACT_DEPENDENCY_MISMATCH:numpy")
-    sessions=list(validated_sessions(payload["sessions"],names))
+    sessions=list(validated_sessions(payload["sessions"],names,_reviewed_context=_reviewed_context))
     if len(sessions)!=length:
         raise ValueError("ARTIFACT_REQUIRES_EXACT_TRAILING_WINDOW")
     day,latest=sessions[-1]
@@ -112,12 +119,20 @@ def predict_snapshot(record,payload,*,batch_size=128):
         scale=torch.tensor(settings["feature_scale"],dtype=torch.float32)
         if mean.shape!=(len(names),) or scale.shape!=mean.shape or not torch.isfinite(mean).all() or not torch.isfinite(scale).all() or not (scale>0).all():
             raise ValueError("ARTIFACT_NORMALIZATION_INVALID")
-        for start in range(0,len(ids),batch_size):
-            subset=ids[start:start+batch_size]
-            x=torch.tensor([[marks[sid][1] for _,marks in sessions] for sid in subset],dtype=torch.float32)
-            with torch.inference_mode():
-                vals=model((x-mean)/scale).numpy().astype(float)*settings["target_scale"]+settings["target_mean"]
-            out.extend(zip(subset,map(float,vals)))
+        # Apply the same bounded CPU policy as training. Restoring the host
+        # thread setting must not let artifact inference start a full OpenMP
+        # team (notably alongside other optional ML runtimes on macOS).
+        previous_threads = torch.get_num_threads()
+        try:
+            torch.set_num_threads(1)
+            for start in range(0,len(ids),batch_size):
+                subset=ids[start:start+batch_size]
+                x=torch.tensor([[marks[sid][1] for _,marks in sessions] for sid in subset],dtype=torch.float32)
+                with torch.inference_mode():
+                    vals=model((x-mean)/scale).numpy().astype(float)*settings["target_scale"]+settings["target_mean"]
+                out.extend(zip(subset,map(float,vals)))
+        finally:
+            torch.set_num_threads(previous_threads)
     else:
         mean=np.asarray(settings["feature_mean"],dtype=float)
         scale=np.asarray(settings["feature_scale"],dtype=float)

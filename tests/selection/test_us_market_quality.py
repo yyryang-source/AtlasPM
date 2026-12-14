@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import csv
-from datetime import date
 import io
 import json
 import os

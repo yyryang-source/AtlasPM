@@ -1,4 +1,4 @@
-"""Synthetic point-in-time panel contracts; real data remains blocked."""
+"""Point-in-time panels; synthetic default with an explicit reviewed-data path."""
 from __future__ import annotations
 from datetime import date
 from array import array
@@ -10,9 +10,14 @@ from atlaspm.engine.contracts import finite, timestamp
 HORIZONS = (1, 5, 10, 21, 63)
 
 
-def validate_panel_metadata(payload,horizon,sequence_length):
+def validate_panel_metadata(payload,horizon,sequence_length,*,_reviewed_context=None):
     if type(sequence_length) is not int or not 1<=sequence_length<=252:
         raise ValueError("INVALID_SEQUENCE_LENGTH")
+    if _reviewed_context is not None:
+        from atlaspm.research.reviewed_training import ReviewedContext
+        if type(_reviewed_context) is not ReviewedContext:
+            raise ValueError("VERIFIED_DATA_REVIEW_CONTEXT_REQUIRED")
+        return _reviewed_context.validate_panel(payload,horizon,sequence_length)
     if payload.get("mode")!="synthetic" or payload.get("synthetic_fixture") is not True:
         from atlaspm.research.data_admission import require_real_training_admission
         require_real_training_admission()
@@ -28,7 +33,7 @@ def validate_panel_metadata(payload,horizon,sequence_length):
     return features
 
 
-def validated_sessions(sessions,features):
+def validated_sessions(sessions,features,*,_reviewed_context=None):
     """Single validation contract shared by JSON and Parquet panel builders."""
     prior=None
     previous_day=None
@@ -42,10 +47,15 @@ def validated_sessions(sessions,features):
         marks={}
         for item in row["assets"]:
             sid=item["security_id"]
-            if not isinstance(sid,str) or not sid.startswith("SYN:") or sid in marks:
-                raise ValueError("INVALID_OR_DUPLICATE_SYNTHETIC_ID")
-            if item.get("source")!="synthetic":
-                raise ValueError("UNVERIFIED_SOURCE")
+            if _reviewed_context is None:
+                if not isinstance(sid,str) or not sid.startswith("SYN:") or sid in marks:
+                    raise ValueError("INVALID_OR_DUPLICATE_SYNTHETIC_ID")
+                if item.get("source")!="synthetic":
+                    raise ValueError("UNVERIFIED_SOURCE")
+            else:
+                _reviewed_context.validate_identity(item,sid)
+                if sid in marks:
+                    raise ValueError("DUPLICATE_REVIEWED_SECURITY_ID")
             if not timestamp(item["observed_at"],"observed_at")<=timestamp(item["available_at"],"available_at")<=close:
                 raise ValueError("FEATURE_LOOKAHEAD")
             if set(item["features"])!=feature_set:
@@ -141,10 +151,10 @@ class WindowLabels:
             yield sid,i,x,y
 
 
-def build_panel(payload, horizon, sequence_length=1, *, compact=False, feature_column=None, regime_config=None, next_session=None, entry_lag_sessions=0):
+def build_panel(payload, horizon, sequence_length=1, *, compact=False, feature_column=None, regime_config=None, next_session=None, entry_lag_sessions=0, _reviewed_context=None):
     if feature_column is not None and not compact:
         raise ValueError('DISK_FEATURES_REQUIRE_COMPACT_PANEL')
-    features=validate_panel_metadata(payload,horizon,sequence_length)
+    features=validate_panel_metadata(payload,horizon,sequence_length,_reviewed_context=_reviewed_context)
     tracker=MarketRegimes(**regime_config) if regime_config is not None else None
     dates,observations=[],[]
     keep_observations=not compact or sequence_length>1
@@ -156,7 +166,7 @@ def build_panel(payload, horizon, sequence_length=1, *, compact=False, feature_c
         valid_indices=array('Q')
     def observations_with_cutoff():
         last=None
-        for day,marks in validated_sessions(payload["sessions"],features):
+        for day,marks in validated_sessions(payload["sessions"],features,_reviewed_context=_reviewed_context):
             last=day
             yield day,marks
         if next_session is not None:

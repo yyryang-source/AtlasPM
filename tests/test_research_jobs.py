@@ -76,7 +76,7 @@ class ResearchJobsTests(unittest.TestCase):
 
 
     def queued_fixture(self):
-        with patch.object(jobs.subprocess,"Popen") as launch,patch.object(jobs,"Thread"):
+        with patch.object(jobs.subprocess,"Popen") as _launch,patch.object(jobs,"Thread"):
             job=queue_job(self.root,"stock-screen","sample",{"prices":b"test"},
                           {"as-of":"2023-12-29"})
         self.assertEqual(read_job(self.root,job)["status"],"queued")

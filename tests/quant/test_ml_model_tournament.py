@@ -141,7 +141,7 @@ class NativeTournamentTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            import lightgbm
+            import lightgbm as lightgbm
         except (ImportError, OSError):
             raise unittest.SkipTest("Optional pip install -e '.[ml]' needed")
 

@@ -107,6 +107,11 @@ def _position(raw: Any, account_id: str) -> dict[str, Any]:
         status = data.get("status")
         if status not in {"ELIGIBLE", "INELIGIBLE", "UNKNOWN"}:
             raise ValueError(f"{key}.collateral.status invalid")
+        encumbrance = data.get("encumbrance_status", "UNKNOWN")
+        if encumbrance not in {"UNENCUMBERED", "ENCUMBERED", "UNKNOWN"}:
+            raise ValueError(f"{key}.collateral.encumbrance_status invalid")
+        if encumbrance != "UNKNOWN" and data.get("source") != "broker":
+            raise ValueError(f"{key}: encumbrance requires a broker-sourced snapshot")
         credited = 0.0
         if status == "ELIGIBLE":
             if data.get("source") != "broker":
@@ -130,6 +135,7 @@ def _position(raw: Any, account_id: str) -> dict[str, Any]:
             "modified_duration": duration, "dv01_usd_per_bp": dv01,
             "broker_recognized_collateral_value": credited,
             "collateral_status": status,
+            "collateral_encumbrance_status": encumbrance,
             "collateral_credit_is_cash": False,
         }
 
@@ -252,6 +258,8 @@ def build_institutional_ledger(payload: Mapping[str, Any]) -> dict[str, Any]:
         unverified_collateral = [
             p["identifier"] for p in positions
             if p["type"] == "treasury" and p["collateral_status"] != "ELIGIBLE"
+            and not (p["collateral_status"] == "INELIGIBLE"
+                     and p["collateral_encumbrance_status"] == "UNENCUMBERED")
         ]
         broker_credit = sum(
             p.get("broker_recognized_collateral_value", 0.0) for p in positions

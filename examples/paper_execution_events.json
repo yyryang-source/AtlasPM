@@ -1,0 +1,101 @@
+{
+  "_synthetic_fixture": "Deterministic invented quotes, tape volume and source digests; no market or broker certification.",
+  "batch_id": "SYN-EXECUTION-TWAP-001",
+  "account_id": "DEMO-MARGIN",
+  "events": [
+    {
+      "event_id": "SYN-EXEC-1",
+      "sequence": 1,
+      "timestamp": "2026-11-20T21:00:00Z",
+      "type": "SUBMIT",
+      "leg_id": "SELL-QQQ-10"
+    },
+    {
+      "event_id": "SYN-EXEC-2",
+      "sequence": 2,
+      "timestamp": "2026-11-20T21:00:00Z",
+      "type": "ACK",
+      "leg_id": "SELL-QQQ-10"
+    },
+    {
+      "event_id": "SYN-EXEC-3",
+      "sequence": 3,
+      "timestamp": "2026-11-20T21:00:00Z",
+      "type": "MATCH",
+      "leg_id": "SELL-QQQ-10",
+      "quote": {
+        "quote_id": "SYN-QUOTE-0",
+        "identifier": "QQQ",
+        "observed_at": "2026-11-20T21:00:00Z",
+        "bid": 300.2,
+        "ask": 300.3,
+        "bid_size": 100,
+        "ask_size": 100,
+        "last_price": 300.25,
+        "cumulative_volume": 1000,
+        "source": "synthetic",
+        "source_evidence_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "event_id": "SYN-EXEC-4",
+      "sequence": 4,
+      "timestamp": "2026-11-20T21:00:01Z",
+      "type": "MATCH",
+      "leg_id": "SELL-QQQ-10",
+      "quote": {
+        "quote_id": "SYN-QUOTE-1",
+        "identifier": "QQQ",
+        "observed_at": "2026-11-20T21:00:01Z",
+        "bid": 300.2,
+        "ask": 300.3,
+        "bid_size": 100,
+        "ask_size": 100,
+        "last_price": 300.25,
+        "cumulative_volume": 1100,
+        "source": "synthetic",
+        "source_evidence_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "event_id": "SYN-EXEC-5",
+      "sequence": 5,
+      "timestamp": "2026-11-20T21:00:10Z",
+      "type": "MATCH",
+      "leg_id": "SELL-QQQ-10",
+      "quote": {
+        "quote_id": "SYN-QUOTE-10",
+        "identifier": "QQQ",
+        "observed_at": "2026-11-20T21:00:10Z",
+        "bid": 300.2,
+        "ask": 300.3,
+        "bid_size": 100,
+        "ask_size": 100,
+        "last_price": 300.25,
+        "cumulative_volume": 1200,
+        "source": "synthetic",
+        "source_evidence_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "event_id": "SYN-EXEC-6",
+      "sequence": 6,
+      "timestamp": "2026-11-20T21:00:20Z",
+      "type": "MATCH",
+      "leg_id": "SELL-QQQ-10",
+      "quote": {
+        "quote_id": "SYN-QUOTE-20",
+        "identifier": "QQQ",
+        "observed_at": "2026-11-20T21:00:20Z",
+        "bid": 300.2,
+        "ask": 300.3,
+        "bid_size": 100,
+        "ask_size": 100,
+        "last_price": 300.25,
+        "cumulative_volume": 1300,
+        "source": "synthetic",
+        "source_evidence_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ]
+}

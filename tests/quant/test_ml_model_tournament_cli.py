@@ -16,7 +16,7 @@ class ModelTournamentCLITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            import lightgbm
+            import lightgbm as lightgbm
         except (ImportError, OSError):
             raise unittest.SkipTest("Install optional pip install -e '.[ml]' for real model fitting")
 

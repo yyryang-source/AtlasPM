@@ -10,7 +10,7 @@ import unittest
 
 from atlaspm.framework import (
     ASSET_SLEEVES, CROSS_CUTTING_CONTROLS, REQUIRED_GATES, STAGES,
-    AssetSleeve, WorkflowStage, mermaid_flowchart, validate_workflow,
+    WorkflowStage, mermaid_flowchart, validate_workflow,
     workflow_report,
 )
 from atlaspm.framework.__main__ import main
