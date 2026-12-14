@@ -39,3 +39,22 @@ jobs:
           python3 deploy/manage.py start --name ci
           python3 deploy/manage.py status --name ci | jq -e '.status=="RUNNING" and .audit.entries>=4'
           python3 deploy/manage.py stop --name ci
+
+  provenance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Verify locked dependency sources, public advisories and tracked secret patterns
+        run: |
+          go install github.com/zricethezav/gitleaks/v8@v8.28.0
+          python scripts/maintenance/verify_supply_chain.py --osv --gitleaks "$(go env GOPATH)/bin/gitleaks"
