@@ -16,6 +16,17 @@ class FoldStore:
                 run_id TEXT NOT NULL, fold INTEGER NOT NULL, content TEXT NOT NULL,
                 sha256 TEXT NOT NULL, PRIMARY KEY(run_id,fold))""")
 
+    @classmethod
+    def reopen(cls,path,run_id):
+        """Join an already-initialized checkpoint run from a local worker."""
+        import re
+        store=cls.__new__(cls)
+        store.path=local_path(path)
+        if not store.path.is_file() or not re.fullmatch("[0-9a-f]{64}",run_id):
+            raise ValueError("INVALID_CHECKPOINT_WORKER_IDENTITY")
+        store.run_id=run_id
+        return store
+
     def connect(self):
         return sqlite3.connect(self.path,timeout=30)
 

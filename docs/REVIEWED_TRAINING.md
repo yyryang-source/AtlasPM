@@ -1,6 +1,6 @@
 # Reviewed local-data training
 
-AtlasPM can train its existing tabular numerical models on an exact locally prepared dataset after an authenticated operator review. The ordinary synthetic trainer, exploratory V5/V6 preparation, live order permissions and model promotion gates retain their defaults. No external data was certified or used to train a model during the offline implementation tests.
+AtlasPM can train its tabular and PyTorch sequence models on an exact locally prepared dataset after an authenticated operator review. The ordinary synthetic trainer, exploratory V5/V6 preparation, live order permissions and model promotion gates retain their defaults. No external data was certified or used to train a model during the offline implementation tests.
 
 The admission scope binds the dataset bytes and parsed content, six evidence files, normalized model configuration, trainer source hashes, Python and numerical dependency versions. A reviewer distinct from the requester must accept all six evidence categories. Approval expires within 30 days and can be revoked. Inputs, evidence, code, dependencies, expiry and revocation are checked before fitting and again before publishing its result. Changes require a new request and review.
 
@@ -62,7 +62,7 @@ A minimal configuration file can contain:
 }
 ```
 
-Supported tabular models reuse the existing implementations: Ridge, historical mean, Elastic Net, Random Forest, LightGBM, XGBoost, CatBoost and MLP. Install the corresponding optional dependencies. This reviewed adapter currently uses one-session feature windows; sequence-model and direct factor-lake admission remain separately blocked. Horizon is a count of observed sessions, not a calendar-day conversion. An entry lag of one changes the label to the next-session-close entry convention; it does not create executable orders.
+Supported tabular models reuse the existing implementations: Ridge, historical mean, Elastic Net, Random Forest, LightGBM, XGBoost, CatBoost and MLP. Install the corresponding optional dependencies. LSTM, GRU and Transformer require the research-deep extra and an approved trailing window of 2–252 sessions. See the [model training guide](../ATLASPM_MODEL_TRAINING_GUIDE.md) for the signed parallel worker budget, checkpoint scope, adaptive ensemble and drift review. Direct admission of arbitrary factor-lake partitions stays blocked. Horizon is a count of observed sessions, not a calendar-day conversion. An entry lag of one changes the label to the next-session-close entry convention; it does not create executable orders.
 
 ## Export from the existing factor store
 
@@ -159,6 +159,6 @@ Run:
 python -m unittest tests.research.test_training_reviewed_admission -v
 ```
 
-The tests use clearly marked deterministic fixtures and actual Ridge fitting. They cover exact data/evidence binding, independent configured reviewer, signature checks, expiry, revocation (including during a fit), identity and point-in-time validation, code changes, idempotency and artifact inference. They do not certify any external dataset or authorize a strategy.
+The tests use clearly marked deterministic fixtures and actual Ridge fitting. They cover signed sequence training and sharded inference, exact data/evidence binding, independent configured reviewer, signature checks, expiry, revocation (including during a fit), identity and point-in-time validation, code changes, idempotency and artifact inference. They do not certify any external dataset or authorize a strategy.
 
 V5/V6 exploratory preflights still report their unresolved source/rights/identity gaps. This implementation does not treat their receipts as certification, does not certify every existing factor-lake partition, and does not remove live backtest, Paper or live-execution gates.

@@ -119,7 +119,7 @@ def train_parquet(root, manifest, *, feature_cache_dir, batch_rows=4096, max_ass
 
 
 def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
-          embargo_sessions=1, ridge_alpha=1., models=None, seed=42, sequence_length=1, sequence_epochs=12, device='cpu', ensemble=None, checkpoint_path=None, batch_size=64, mixed_precision=False, array_budget_mib=None, spill_dir=None, prediction_archive_path=None, feature_column=None, prepared_panel=None, model_artifact_path=None, epoch_checkpoint=False, monitoring=None, regime_ensemble=None, incremental_ridge=False, model_parameters=None, next_session=None, training_window_sessions=None, entry_lag_sessions=0, _reviewed_context=None):
+          embargo_sessions=1, ridge_alpha=1., models=None, seed=42, sequence_length=1, sequence_epochs=12, device='cpu', ensemble=None, checkpoint_path=None, batch_size=64, mixed_precision=False, array_budget_mib=None, spill_dir=None, prediction_archive_path=None, feature_column=None, prepared_panel=None, model_artifact_path=None, epoch_checkpoint=False, monitoring=None, regime_ensemble=None, incremental_ridge=False, model_parameters=None, next_session=None, training_window_sessions=None, entry_lag_sessions=0, parallelism=None, _reviewed_context=None):
     if _reviewed_context is not None:
         from atlaspm.research.reviewed_training import ReviewedContext
         if type(_reviewed_context) is not ReviewedContext:
@@ -139,6 +139,11 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
     alpha=finite(ridge_alpha,"ridge_alpha",minimum=.000001)
     if any(m in SEQUENCE_MODELS for m in models) and sequence_length < 2:
         raise ValueError('SEQUENCE_MODELS_REQUIRE_MULTIPLE_SESSIONS')
+    if parallelism is not None:
+        from atlaspm.research.training_distributed import validate_parallelism
+        validate_parallelism(parallelism,device,batch_size)
+        if not set(models).intersection(SEQUENCE_MODELS):
+            raise ValueError("PARALLELISM_REQUIRES_SEQUENCE_MODEL")
     if type(epoch_checkpoint) is not bool or (epoch_checkpoint and checkpoint_path is None):
         raise ValueError('EPOCH_CHECKPOINT_REQUIRES_FOLD_STORE')
     if epoch_checkpoint and not any(m in SEQUENCE_MODELS for m in models):
@@ -199,6 +204,10 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
         config['regime_ensemble']=regime_ensemble
     if monitoring is not None:
         config['monitoring']=monitoring
+    if parallelism is not None:
+        config["parallelism"]=parallelism
+    if _reviewed_context is not None:
+        config["admission_request_id"]=_reviewed_context.request_id
     if epoch_checkpoint:
         config['epoch_checkpoint']=True
     if artifact_store is not None:
@@ -222,6 +231,8 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
     # Validate resource settings even when every fold is cached.
     FoldArrays(array_budget_mib,spill_dir)
     for fold_index,fold in enumerate(folds):
+        if _reviewed_context is not None and epoch_checkpoint:
+            _reviewed_context.verify_payload(payload)
         added=None
         if incremental is not None:
             added=incremental.update_prefix(IndexedRows(samples,fold['train']))
@@ -245,7 +256,8 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
                     raise ValueError("CHECKPOINT_ARTIFACT_MISMATCH")
                 for name,key in ids.items():
                     record=artifact_store.load(key)
-                    if record["model"]!=name or record["dataset_sha256"]!=fingerprint or record["fold_index"]!=fold_index:
+                    if (record["model"]!=name or record["dataset_sha256"]!=fingerprint or record["fold_index"]!=fold_index
+                            or record.get("admission_request_id")!=config.get("admission_request_id")):
                         raise ValueError("CHECKPOINT_ARTIFACT_MISMATCH")
             audit.append(cached["audit"])
             model_settings=dict(cached["audit"]["model_settings"])
@@ -284,17 +296,27 @@ def _train(payload, *, horizon=5, minimum_train_sessions=20, test_sessions=5,
                     if epoch_checkpoint:
                         from atlaspm.research.training_checkpoint import EpochStore
                         epoch_store=EpochStore(store,fold_index,name)
-                    values,settings=fit_sequence(name,sequence_train,y,sequence_test,seed,
+                    fit=fit_sequence
+                    extra={}
+                    if parallelism is not None:
+                        from atlaspm.research.training_distributed import fit_parallel
+                        fit=fit_parallel
+                        extra["parallelism"]=parallelism
+                        if _reviewed_context is not None:
+                            extra["admission_guard"]=lambda: _reviewed_context.verify_payload(payload)
+                    values,settings=fit(name,sequence_train,y,sequence_test,seed,
                                                  epochs=sequence_epochs,device=device,batch_size=batch_size,
                                                  mixed_precision=mixed_precision,
                                                  capture_weights=saved_weights.update if artifact_store is not None else None,
-                                                 epoch_store=epoch_store)
+                                                 epoch_store=epoch_store,**extra)
                 else:
                     values,settings=_predict_tabular_fold(name,z,y,test,seed,
                         test_count=len(test_rows),coef=coef,intercept=intercept,alpha=alpha,
                         parameters=model_parameters.get(name),
                         capture_weights=saved_weights.update if artifact_store is not None else None)
                 if artifact_store is not None:
+                    if _reviewed_context is not None and name in SEQUENCE_MODELS:
+                        _reviewed_context.verify_payload(payload)
                     if name in SEQUENCE_MODELS:
                         weights=saved_weights
                         snapshot_settings=settings

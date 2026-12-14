@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 
 from atlaspm.data.market_db import private_path
+from atlaspm.research.training_sequence import SEQUENCE_MODELS
 from atlaspm.engine.contracts import timestamp
 from atlaspm.research.training_registry import FLAGS, _connect, canonical, digest, local_path, register
 
@@ -83,14 +84,22 @@ def _code_digest():
 def _dependency_versions(settings):
     from atlaspm.research.training_models import versions
     import platform
-    return {"python":platform.python_version(),**versions(settings["models"])}
+    deps={"python":platform.python_version(),**versions(settings["models"])}
+    if set(settings["models"]).intersection(SEQUENCE_MODELS):
+        from importlib.metadata import version,PackageNotFoundError
+        try:
+            deps["torch"]=version("torch")
+        except PackageNotFoundError as exc:
+            raise ValueError("SEQUENCE_MODEL_REQUIRES_PYTORCH") from exc
+    return deps
 
 
 def configuration(raw):
     from atlaspm.engine.contracts import finite
     from atlaspm.research.training_dataset import HORIZONS
-    from atlaspm.research.training_models import MODELS
-    if not isinstance(raw,dict) or set(raw)-set(CONFIG_DEFAULTS):
+    from atlaspm.research.training_models import MODELS,validate_parameters
+    optional={"sequence_length","sequence_epochs","batch_size","device","parallelism","model_parameters","ensemble","monitoring"}
+    if not isinstance(raw,dict) or set(raw)-set(CONFIG_DEFAULTS)-optional:
         raise ValueError("REVIEWED_TRAINING_CONFIG_FIELDS")
     result={**CONFIG_DEFAULTS,**raw}
     for field,lo,hi in (("minimum_train_sessions",2,5000),("test_sessions",1,1000),
@@ -106,8 +115,55 @@ def configuration(raw):
         raise ValueError("REVIEWED_TRAINING_WINDOW")
     result["ridge_alpha"]=finite(result["ridge_alpha"],"ridge_alpha",minimum=.000001)
     names=result["models"]
-    if not isinstance(names,list) or not 1<=len(names)<=8 or len(names)!=len(set(names)) or any(m not in MODELS for m in names):
-        raise ValueError("REVIEWED_TRAINING_TABULAR_MODELS_REQUIRED")
+    if (not isinstance(names,list) or not 1<=len(names)<=len(MODELS+SEQUENCE_MODELS)
+        or any(m not in MODELS+SEQUENCE_MODELS for m in names) or len(names)!=len(set(names))):
+        raise ValueError("REVIEWED_TRAINING_UNKNOWN_OR_DUPLICATE_MODELS")
+    if "model_parameters" in raw:
+        params=raw["model_parameters"]
+        if not isinstance(params,dict) or set(params)-set(names):
+            raise ValueError("INVALID_MODEL_PARAMETER_MAPPING")
+        result["model_parameters"]={k:validate_parameters(k,v) for k,v in params.items()}
+    if set(names).intersection(SEQUENCE_MODELS):
+        for key,lo,hi,default in (("sequence_length",2,252,None),("sequence_epochs",1,200,12),("batch_size",1,8192,64)):
+            value=result.setdefault(key,default)
+            if type(value) is not int or not lo<=value<=hi:
+                raise ValueError("REVIEWED_TRAINING_CONFIG_RANGE:"+key)
+        device=result.setdefault("device","cpu")
+        if device not in ("cpu","cuda"):
+            raise ValueError("REVIEWED_TRAINING_DEVICE")
+        if "parallelism" in result or device=="cuda":
+            from atlaspm.research.training_distributed import validate_parallelism
+            validate_parallelism(result.get("parallelism"),device,result["batch_size"])
+    elif (optional-{"model_parameters","monitoring","ensemble"}).intersection(raw):
+        raise ValueError("REVIEWED_SEQUENCE_SETTINGS_REQUIRE_SEQUENCE_MODEL")
+    for kind in ("ensemble","monitoring"):
+        if kind not in raw:
+            continue
+        opts=raw[kind]
+        ensemble=kind=="ensemble"
+        extras={"temperature","reference_model"} if ensemble else {"coverage","baseline"}
+        fields={"window_dates","minimum_dates","drift_ratio","minimum_improvement"}|extras
+        if not isinstance(opts,dict) or set(opts)-fields or len(names)<2:
+            raise ValueError("REVIEWED_TRAINING_COMPARISON_FIELDS")
+        reference=opts.get("reference_model" if ensemble else "baseline","historical_mean")
+        if reference not in names:
+            raise ValueError("REVIEWED_TRAINING_COMPARISON_BASELINE")
+        window,minimum=opts.get("window_dates",30),opts.get("minimum_dates",10)
+        if type(window) is not int or type(minimum) is not int or not 2<=minimum<=window<=252:
+            raise ValueError("REVIEWED_TRAINING_COMPARISON_WINDOW")
+        ratio=finite(opts.get("drift_ratio",1.5),"drift_ratio")
+        improvement=finite(opts.get("minimum_improvement",.05),"minimum_improvement")
+        if ratio<=1 or not 0<=improvement<1:
+            raise ValueError("REVIEWED_TRAINING_COMPARISON_THRESHOLDS")
+        common=dict(window_dates=window,minimum_dates=minimum,drift_ratio=ratio,minimum_improvement=improvement)
+        if ensemble:
+            temperature=finite(opts.get("temperature",.01),"temperature",minimum=.000001)
+            result[kind]=dict(**common,reference_model=reference,temperature=temperature)
+        else:
+            coverage=finite(opts.get("coverage",.9),"coverage")
+            if not .5<coverage<1:
+                raise ValueError("REVIEWED_TRAINING_COMPARISON_COVERAGE")
+            result[kind]=dict(**common,baseline=reference,coverage=coverage)
     return result
 
 
@@ -319,6 +375,14 @@ def _verified(registry_path,request_id,*,connection=None):
     return request,payload,events[-1]["event_sha256"]
 
 
+def _sequence_checkpoint(path):
+    # Workers only need the separate, locally scoped numerical checkpoint store.
+    candidate=Path(path).with_suffix(".sequence.sqlite3")
+    if candidate.is_symlink():
+        raise ValueError("REVIEWED_CHECKPOINT_SYMLINK_DENIED")
+    return str(local_path(candidate))
+
+
 @dataclass(frozen=True)
 class ReviewedContext:
     registry_path: Path
@@ -331,13 +395,18 @@ class ReviewedContext:
         if digest(payload)!=expected:
             raise ValueError("DATA_REVIEW_PAYLOAD_MISMATCH")
         if self.inference_window_sha256 is not None:
-            if len(payload["sessions"])!=1 or payload!=dict(full,sessions=[next((s for s in full["sessions"] if s["date"]==payload["sessions"][0]["date"]),None)]):
+            length=request["config"].get("sequence_length",1)
+            rows=payload["sessions"]
+            if (len(rows)!=length or not any(
+                    payload==dict(full,sessions=full["sessions"][i-length:i])
+                    for i in range(length,len(full["sessions"])+1)
+                    if full["sessions"][i-1]["date"]==rows[-1]["date"])):
                 raise ValueError("DATA_REVIEW_INFERENCE_WINDOW_NOT_APPROVED")
         return request,event
 
     def validate_panel(self,payload,horizon,sequence_length):
         request,_=self.verify_payload(payload)
-        if horizon!=request["config"]["horizon"] or sequence_length!=1:
+        if horizon!=request["config"]["horizon"] or sequence_length!=request["config"].get("sequence_length",1):
             raise ValueError("DATA_REVIEW_MODEL_HORIZON_OR_SEQUENCE_MISMATCH")
         return _panel(payload)
 
@@ -347,6 +416,8 @@ class ReviewedContext:
         request,_=self.verify_payload(payload)
         defaults={k:v.default for k,v in inspect.signature(_train).parameters.items() if v.default is not inspect.Parameter.empty}
         expected={**defaults,**request["config"],"_reviewed_context":self,"model_artifact_path":str(self.registry_path)}
+        if "sequence_length" in request["config"]:
+            expected.update(checkpoint_path=_sequence_checkpoint(self.registry_path),epoch_checkpoint=True)
         for key in expected:
             if options[key]!=expected[key]:
                 raise ValueError("DATA_REVIEW_UNAPPROVED_KERNEL_OPTION:"+key)
@@ -366,7 +437,8 @@ def train_reviewed(*,registry_path,request_id):
     context=ReviewedContext(path,request_id)
     # Preserve exact real identities and source tags through the same labels,
     # purged folds, feature normalization and estimator implementations.
-    result=_train(payload,**request["config"],model_artifact_path=str(path),_reviewed_context=context)
+    extra={"checkpoint_path":_sequence_checkpoint(path),"epoch_checkpoint":True} if "sequence_length" in request["config"] else {}
+    result=_train(payload,**request["config"],model_artifact_path=str(path),_reviewed_context=context,**extra)
     context.verify_payload(payload)  # revocation/expiry/input mutation during fit fails closed
     result.update(version="reviewed_return_research_v1",data_origin=payload["data_origin"],training_data_authorized=True,
         real_data_training_performed=payload["data_origin"]=="external_data",
@@ -387,14 +459,17 @@ def predict_reviewed(*,registry_path,request_id,artifact_id,session_date):
     """
     from atlaspm.research.training_artifacts import ModelArtifacts,predict_snapshot
     path=local_path(registry_path)
-    _,payload,_=_verified(path,request_id)
+    request,payload,_=_verified(path,request_id)
     record=ModelArtifacts(path).load(artifact_id)
     if record.get("admission_request_id")!=request_id:
         raise ValueError("DATA_REVIEW_ARTIFACT_ADMISSION_MISMATCH")
-    sessions=[s for s in payload["sessions"] if s["date"]==session_date]
-    if len(sessions)!=1:
+    if record["model"] not in request["config"]["models"] or record["dataset_sha256"]!=request["dataset_sha256"]:
+        raise ValueError("DATA_REVIEW_ARTIFACT_SCOPE_MISMATCH")
+    stops=[i for i,s in enumerate(payload["sessions"],1) if s["date"]==session_date]
+    length=request["config"].get("sequence_length",1)
+    if len(stops)!=1 or stops[0]<length:
         raise ValueError("DATA_REVIEW_INFERENCE_SESSION_NOT_FOUND")
-    window={**payload,"sessions":sessions}
+    window={**payload,"sessions":payload["sessions"][stops[0]-length:stops[0]]}
     context=replace(ReviewedContext(path,request_id),inference_window_sha256=digest(window))
     result=predict_snapshot(record,window,_reviewed_context=context)
     context.verify_payload(window)

@@ -88,6 +88,73 @@ class ReviewedAdmissionTests(unittest.TestCase):
         repeated=rt.train_reviewed(registry_path=self.db,request_id=key)
         self.assertEqual(result["research_run_id"],repeated["research_run_id"])
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"),"research-deep extra")
+    def test_reviewed_distributed_training_replay_maturity_and_revocation(self):
+        self.config.update(models=["historical_mean","gru"],sequence_length=4,batch_size=7,
+                           test_sessions=40,sequence_epochs=2,device="cpu",
+                           ensemble={"window_dates":6,"minimum_dates":3},
+                           monitoring={"window_dates":6,"minimum_dates":3},
+                           parallelism={"workers":2,"timeout_seconds":120,"cuda_memory_mib":0})
+        key=self.request()
+        with self.assertRaisesRegex(ValueError,"APPROVAL_REQUIRED"):
+            rt.train_reviewed(registry_path=self.db,request_id=key)
+        self.approve(key)
+        result=rt.train_reviewed(registry_path=self.db,request_id=key)
+        self.assertFalse(result["model_registry_admission"])
+        self.assertFalse(result["live_execution_enabled"])
+        self.assertFalse(result["monitoring"]["automatic_promotion_enabled"])
+        self.assertEqual(result["ensemble_weight_history"][0]["matured_dates"],0)
+        self.assertEqual(result["ensemble_weight_history"][0]["weights"]["historical_mean"],1.)
+        self.assertEqual(len(result["folds"]),1)
+        fold=result["folds"][0]
+        self.assertEqual(len(fold["model_settings"]["gru"]["ranks"]),2)
+        for name,artifact in fold["model_artifact_ids"].items():
+            predicted=rt.predict_reviewed(registry_path=self.db,request_id=key,artifact_id=artifact,
+                                         session_date=fold["test_start"])
+            expected={r["security_id"]:r["prediction"] for r in result["predictions"][name]
+                      if r["date"]==fold["test_start"]}
+            for row in predicted["predictions"]:
+                self.assertAlmostEqual(row["prediction"],expected[row["security_id"]],places=6)
+        resumed=rt.train_reviewed(registry_path=self.db,request_id=key)
+        self.assertEqual(resumed["resumed_folds"],1)
+        self.assertEqual(result["predictions"],resumed["predictions"])
+        revoked=rt.review_template(registry_path=self.db,request_id=key,reviewer="fixture-reviewer",
+                                   decision="REVOKE",reason="End of signed sequence test")
+        rt.record_review(registry_path=self.db,review=revoked,signature=rt._signature(revoked))
+        with self.assertRaisesRegex(ValueError,"APPROVAL_REQUIRED"):
+            rt.train_reviewed(registry_path=self.db,request_id=key)
+        with self.assertRaisesRegex(ValueError,"APPROVAL_REQUIRED"):
+            rt.predict_reviewed(registry_path=self.db,request_id=key,artifact_id=fold["model_artifact_ids"]["gru"],
+                                session_date=fold["test_start"])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"),"research-deep extra")
+    def test_changing_request_prevents_reuse_of_prior_checkpoint_or_reordered_sequence(self):
+        self.config.update(models=["lstm","transformer"],sequence_length=3,test_sessions=50,sequence_epochs=1)
+        first=self.request()
+        self.approve(first)
+        result=rt.train_reviewed(registry_path=self.db,request_id=first)
+        fold=result["folds"][0]
+        for name,artifact in fold["model_artifact_ids"].items():
+            predictions=rt.predict_reviewed(registry_path=self.db,request_id=first,artifact_id=artifact,
+                                            session_date=fold["test_start"])
+            self.assertEqual(len(predictions["predictions"]),4)
+            with self.assertRaisesRegex(ValueError,"SESSION_NOT_FOUND"):
+                rt.predict_reviewed(registry_path=self.db,request_id=first,artifact_id=artifact,
+                                    session_date=self.panel["sessions"][0]["date"])
+        wrong={**self.panel,"sessions":self.panel["sessions"][:3][::-1]}
+        with self.assertRaisesRegex(ValueError,"WINDOW_NOT_APPROVED"):
+            rt.ReviewedContext(self.db,first,digest(wrong)).verify_payload(wrong)
+        quality=Path(self.evidence["quality_review"])
+        quality.write_text("Updated independent fixture evidence",encoding="utf-8")
+        second=self.request()
+        self.approve(second)
+        current=rt.train_reviewed(registry_path=self.db,request_id=second)
+        self.assertNotEqual(result["checkpoint_run_id"],current["checkpoint_run_id"])
+        self.assertEqual(current["resumed_folds"],0)
+        with self.assertRaisesRegex(ValueError,"ADMISSION_MISMATCH"):
+            rt.predict_reviewed(registry_path=self.db,request_id=second,
+                                artifact_id=fold["model_artifact_ids"]["lstm"],session_date=fold["test_start"])
+
     def test_trust_root_signature_and_self_approval_rejected(self):
         key=self.request()
         review=rt.review_template(registry_path=self.db,request_id=key,reviewer="fixture-reviewer",
