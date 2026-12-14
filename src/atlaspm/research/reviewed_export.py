@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import closing
 import csv
 from datetime import UTC,datetime,timedelta
+from fractions import Fraction
 import io
 import json
 import os
@@ -80,6 +81,39 @@ def _check_identity_origin(member, test_fixture):
         raise ValueError("REVIEWED_EXPORT_FIXTURE_IDENTITY_CANNOT_BE_REAL")
 
 
+def _match_replay_actions(panel, snapshot, events, first, last):
+    """Check the actual dated ledger again at export, including post-exit days."""
+    day = snapshot["trade_date"]
+    seen = set()
+    for claim in snapshot["actions"]:
+        if claim["security_id"] not in panel["sectors"] or not first <= claim["effective_date"] <= last:
+            continue
+        _check_identity_origin(claim, panel["synthetic_fixture"])
+        event = events.get(claim["record_id"])
+        if (not event or event["security_id"] != claim["security_id"]
+                or event["effective_date"] != claim["effective_date"]):
+            raise ValueError("REVIEWED_EXPORT_UNDECLARED_OR_CONFLICTING_ACTION")
+        kind = event["kind"]
+        expected = "CASH_EXIT" if kind == "CASH_MERGER" else kind
+        if (claim["kind"] != expected
+                or claim["known_date"] >= timestamp(event["available_at"], "action").astimezone(UTC).date().isoformat()
+                or (kind == "SPLIT" and Fraction(claim["value"]) != Fraction(event["new_shares"], event["old_shares"]))
+                or (kind in {"CASH_DIVIDEND", "CASH_MERGER"}
+                    and Fraction(claim["value"]) != Fraction(str(event["cash_per_share"])))
+                or (kind == "TICKER_CHANGE" and event["new_symbol"] != claim["new_symbol"])):
+            raise ValueError("REVIEWED_EXPORT_ACTION_LEDGER_TERMS_OR_AVAILABILITY")
+        seen.add(event["event_id"])
+    for event in events.values():
+        if event["kind"] == "LISTING":
+            if day == event["effective_date"] and not any(
+                    m["security_id"] == event["security_id"] and m["valid_from"] == day
+                    and m["known_date"] < timestamp(event["available_at"], "listing").astimezone(UTC).date().isoformat()
+                    for m in snapshot["members"]):
+                raise ValueError("REVIEWED_EXPORT_LISTING_EVIDENCE")
+        elif day >= event["effective_date"] and event["event_id"] not in seen:
+            raise ValueError("REVIEWED_EXPORT_MISSING_OR_RETRACTED_ACTION")
+
+
 def _add_execution_marks(panel, *, scope_path, lineage, calendar, identities, aggregates, memory, threads):
     """Bind the strict factor lineage to complete, witnessed regular-session bars."""
     from atlaspm.research import reviewed_backtest
@@ -90,7 +124,7 @@ def _add_execution_marks(panel, *, scope_path, lineage, calendar, identities, ag
     fields = {"start", "end", "data_origin", "factor_lineage_id", "symbol_to_security_id",
               "sectors", "universe_known_at", "price_adjustment", "volume_unit",
               "source_reference", "backtest_rights_reviewed"}
-    if (not isinstance(scope, dict) or set(scope) != fields or scope["start"] != first or scope["end"] != last
+    if (not isinstance(scope, dict) or set(scope) - {"events"} != fields or scope["start"] != first or scope["end"] != last
             or scope["data_origin"] != panel["data_origin"] or scope["backtest_rights_reviewed"] is not True
             or scope["price_adjustment"] != "unadjusted" or scope["volume_unit"] != "shares"
             or not isinstance(scope["source_reference"], str) or not 8 <= len(scope["source_reference"].strip()) <= 1000):
@@ -100,8 +134,15 @@ def _add_execution_marks(panel, *, scope_path, lineage, calendar, identities, ag
     if (scope["factor_lineage_id"] != lineage["evidence_id"] or any(
             month["window_policy"] != factor_db.STRICT_WINDOW_POLICY for month in lineage["months"])):
         raise ValueError("REVIEWED_EXPORT_STRICT_FACTOR_LINEAGE_REQUIRED")
-    if (mapping != scope["symbol_to_security_id"] or any(row != mapping for row in identities.values())
-            or not isinstance(scope["sectors"], dict) or set(scope["sectors"]) != set(mapping.values())):
+    events = scope.get("events", [])
+    # A raw cross-session price change is not an economic return through
+    # a split or an alias change. Limit this path to same-session factors.
+    if not isinstance(events, list) or (events and set(panel["feature_names"]) - {"intraday_return", "intraday_range"}):
+        raise ValueError("REVIEWED_EXPORT_EVENT_SAFE_FACTORS_REQUIRED")
+    symbols = {s for day in identities.values() for s in day}
+    ids = {sid for day in identities.values() for sid in day.values()}
+    if (mapping != scope["symbol_to_security_id"] or (not events and any(row != mapping for row in identities.values()))
+            or not isinstance(scope["sectors"], dict) or set(scope["sectors"]) != ids):
         raise ValueError("REVIEWED_EXPORT_REPLAY_IDENTITY_MISMATCH")
     known = timestamp(scope["universe_known_at"], "universe_known_at").astimezone(UTC)
     if known >= datetime.fromtimestamp(calendar[first][0]/1000, UTC):
@@ -129,18 +170,21 @@ def _add_execution_marks(panel, *, scope_path, lineage, calendar, identities, ag
         day = session["date"]
         start_ms, _ = calendar[day]
         session["open_at"] = datetime.fromtimestamp(start_ms/1000, UTC).isoformat()
+        names = {sid: symbol for symbol, sid in identities[day].items()}
         for asset in session["assets"]:
+            if events:
+                asset["symbol"] = names[asset["security_id"]]
             rows[day, asset["security_id"]] = asset
     # One counter per symbol/session. Never retain every 5m observation.
     cursor = {}
     bar_count = 0
     cutoff = datetime.fromtimestamp(calendar[last][1]/1000, UTC).isoformat()
     with closing(unified.iter_batches("equity_5m", start=first, end=last, as_of=cutoff,
-            symbols=sorted(mapping), purpose="exploratory", batch_size=512, memory=memory, threads=threads)) as batches:
+            symbols=sorted(symbols), purpose="exploratory", batch_size=512, memory=memory, threads=threads)) as batches:
         for batch in batches:
             for symbol, trade_date, stamp, opening, high, low, close, volume, count, unique, bar_end in batch.rows:
                 day = str(trade_date)
-                key = (day, mapping[symbol])
+                key = (day, identities.get(day, {}).get(symbol))
                 if key not in rows or type(stamp) is not int or stamp != cursor.get(key, calendar[day][0]):
                     raise ValueError("REVIEWED_EXPORT_MISSING_OR_UNEXPECTED_BAR")
                 if count != 5 or unique != 5 or bar_end != stamp + 300000 or bar_end > calendar[day][1]:
@@ -169,6 +213,8 @@ def _add_execution_marks(panel, *, scope_path, lineage, calendar, identities, ag
             raise ValueError("REVIEWED_EXPORT_FACTOR_BAR_AGGREGATE_MISMATCH")
     panel.update(mode="reviewed_backtest", universe_known_at=scope["universe_known_at"],
                  sectors=scope["sectors"], price_adjustment=scope["price_adjustment"])
+    if events:
+        panel["events"] = events
     reviewed_backtest._dataset(panel, {"score_feature": panel["feature_names"][0], "top_k": 1})
     return {"status": "BACKTEST_PANEL_PREPARED_APPROVAL_REQUIRED", "backtest_scope_receipt": receipt,
             "prior_identity_snapshot_sha256": digest(snapshot), "prior_identity_date": prior,
@@ -261,7 +307,7 @@ def export_gateway_panel(*,source,start,end,symbols,features,availability_csv,ou
                 mapping[symbol]=sid
         if len(set(mapping.values()))!=len(mapping):
             raise ValueError("REVIEWED_EXPORT_DUPLICATE_SECURITY_IDENTITY")
-        if any(a["security_id"] in mapping.values() and start<=a["effective_date"]<=end for a in snap["actions"]):
+        if backtest_scope is None and any(a["security_id"] in mapping.values() and start<=a["effective_date"]<=end for a in snap["actions"]):
             raise ValueError("REVIEWED_EXPORT_CORPORATE_ACTION_REQUIRES_ADJUSTED_SOURCE_REVIEW")
         identities[day]=mapping
         snapshots[day]=digest(snap)
@@ -314,13 +360,23 @@ def export_gateway_panel(*,source,start,end,symbols,features,availability_csv,ou
     _panel(panel)
     extension={}
     if backtest_scope is not None:
-        if len(used)!=len(calendar)*len(symbols):
-            raise ValueError("REVIEWED_EXPORT_FIXED_UNIVERSE_COVERAGE")
+        if (used != {(symbol, day) for day, mapping in identities.items() for symbol in mapping}
+                or {symbol for symbol, _ in used} != set(symbols)):
+            raise ValueError("REVIEWED_EXPORT_FIXED_UNIVERSE_COVERAGE_OR_EVENT_MISMATCH")
         extension=_add_execution_marks(panel,scope_path=backtest_scope,lineage=lineage,calendar=hours,
                                        identities=identities,aggregates=aggregates,memory=memory,threads=threads)
-    if (quality_review._ledger_digest()!=before or
-        any(digest(unified.review_security(as_of=day,trade_date=day))!=sha for day,sha in snapshots.items())):
+    if quality_review._ledger_digest() != before:
         raise ValueError("REVIEWED_EXPORT_IDENTITY_EVIDENCE_CHANGED")
+    events = {e["event_id"]: e for e in panel.get("events", [])}
+    for day, sha in snapshots.items():
+        current = unified.review_security(as_of=day, trade_date=day)
+        if digest(current) != sha:
+            raise ValueError("REVIEWED_EXPORT_IDENTITY_EVIDENCE_CHANGED")
+        if backtest_scope is not None:
+            _match_replay_actions(panel, current, events, start, end)
+    if events:
+        extension.update(event_count=len(events), events_sha256=digest(panel["events"]),
+                         inactive_symbol_sessions=len(symbols)*len(calendar)-len(used))
     if any(fingerprint(Path(item["path"]))!=item for item in sources) or _file(availability_csv,MAX_EVIDENCE_BYTES)[1]!=availability:
         raise ValueError("REVIEWED_EXPORT_SOURCE_CHANGED")
     if lineage is not None:
@@ -343,7 +399,7 @@ def export_gateway_panel(*,source,start,end,symbols,features,availability_csv,ou
         "sqlite_observations_sha256":digest([[*key,*value] for key,value in sorted(sqlite_rows.items())]) if sqlite_rows is not None else None,
         "availability_receipt":availability,"identity_ledger_sha256":before,
         "identity_snapshots_sha256":digest(snapshots),"factor_lineage_id":lineage["evidence_id"] if lineage else None,
-        "missing_selected_symbol_sessions":len(symbols)*len(calendar)-len(used),
+        "missing_selected_symbol_sessions":0 if events else len(symbols)*len(calendar)-len(used),
         "point_in_time_verified":False,"approved_for_backtest":False,"training_data_authorized":False,
         "source_authenticity_verified_by_software":False,
         "availability_basis":"operator_supplied_actual_maximum_input_availability_receipt",

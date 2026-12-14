@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 
 from atlaspm.engine.contracts import Candidate, finite, timestamp
+from atlaspm.engine.replay_events import event_role, validate_events
 from atlaspm.research import reviewed_training as admission
 from atlaspm.research.training_registry import FLAGS, _connect, canonical, digest, local_path, register
 
@@ -68,7 +69,7 @@ def configuration(raw):
 def _dataset(payload, config):
     fields = {"mode", "synthetic_fixture", "data_origin", "providers", "feature_names", "sessions",
               "universe_known_at", "sectors", "price_adjustment"}
-    if not isinstance(payload, dict) or set(payload) != fields or payload["mode"] != "reviewed_backtest":
+    if not isinstance(payload, dict) or set(payload) - {"events"} != fields or payload["mode"] != "reviewed_backtest":
         raise ValueError("REVIEWED_BACKTEST_DATASET_SCHEMA")
     sessions = payload["sessions"]
     if not isinstance(sessions, list) or not 2 <= len(sessions) <= MAX_SESSIONS:
@@ -88,9 +89,9 @@ def _dataset(payload, config):
             raise ValueError("REVIEWED_BACKTEST_SESSION_FIELDS")
         assets = []
         for asset in row["assets"]:
-            if not isinstance(asset, dict) or set(asset) != {"security_id", "source", "observed_at", "available_at", "open", "close", "volume", "features"}:
+            if not isinstance(asset, dict) or set(asset) - {"symbol"} != {"security_id", "source", "observed_at", "available_at", "open", "close", "volume", "features"}:
                 raise ValueError("REVIEWED_BACKTEST_ASSET_FIELDS")
-            assets.append({k: v for k, v in asset.items() if k not in {"open", "volume"}})
+            assets.append({k: v for k, v in asset.items() if k not in {"open", "volume", "symbol"}})
         panel["sessions"].append({"date": row["date"], "close_at": row["close_at"], "assets": assets})
     admission._panel(panel)
     if not isinstance(config["score_feature"], str) or config["score_feature"] not in payload["feature_names"]:
@@ -116,8 +117,6 @@ def _dataset(payload, config):
             or decision.date() != closing.date()):
             raise ValueError("REVIEWED_BACKTEST_SESSION_CLOCK_MISMATCH")
         assets = session["assets"]
-        if len(assets) != len(sectors) or {a["security_id"] for a in assets} != set(sectors):
-            raise ValueError("REVIEWED_BACKTEST_FIXED_UNIVERSE_COVERAGE")
         for asset in assets:
             if (timestamp(asset["observed_at"], "observed_at") != closing
                 or not closing <= timestamp(asset["available_at"], "available_at") <= decision):
@@ -128,6 +127,7 @@ def _dataset(payload, config):
                 raise ValueError("REVIEWED_BACKTEST_FEATURE_SCHEMA")
             for name, value in asset["features"].items():
                 finite(value, name)
+    validate_events(payload)
     return panel
 
 
@@ -137,12 +137,16 @@ def _event_evidence(evidence, payload):
         if source != evidence[role]:
             raise ValueError("DATA_REVIEW_EVIDENCE_CHANGED")
         body = admission._json(raw)
+        events = [e for e in payload.get("events", []) if event_role(e) == role]
         expected = {"role": role, "start": payload["sessions"][0]["date"], "end": payload["sessions"][-1]["date"],
-                    "security_ids": sorted(payload["sectors"]), "assertion": "no_events_in_exact_scope", "events": []}
+                    "security_ids": sorted(payload["sectors"]),
+                    "assertion": "complete_events_in_exact_scope" if events else "no_events_in_exact_scope",
+                    "events": events}
         if (not isinstance(body, dict) or set(body) != set(expected) | {"source_reference"}
-            or any(body.get(k) != v for k, v in expected.items())
-            or not isinstance(body["source_reference"], str) or not 8 <= len(body["source_reference"]) <= 1000):
-            raise ValueError("REVIEWED_BACKTEST_EVENT_FREE_EVIDENCE_REQUIRED:" + role)
+            or digest({k: body[k] for k in expected}) != digest(expected)
+            or not isinstance(body["source_reference"], str) or not 8 <= len(body["source_reference"].strip()) <= 1000):
+            reason = "EVENT_EVIDENCE_MISMATCH" if events else "EVENT_FREE_EVIDENCE_REQUIRED"
+            raise ValueError("REVIEWED_BACKTEST_" + reason + ":" + role)
         if payload["data_origin"] == "external_data" and admission._fixture_source(body["source_reference"]):
             raise ValueError("REVIEWED_BACKTEST_FIXTURE_EVIDENCE_CANNOT_BE_REAL:" + role)
 
@@ -151,7 +155,8 @@ def _code_digest():
     root = Path(__file__).parents[1]
     names = ["research/reviewed_backtest.py", "research/reviewed_training.py", "research/training_registry.py",
              "data/market_db.py", "engine/replay.py", "engine/contracts.py", "engine/replay_execution.py",
-             "execution/oms_controls.py"]
+             "data/hf_stock5m_security_master_v53.py", "engine/replay_events.py",
+             "engine/replay_performance.py", "risk/tail_risk.py", "execution/oms_controls.py"]
     return digest({name: hashlib.sha256((root/name).read_bytes()).hexdigest() for name in names})
 
 
@@ -225,6 +230,9 @@ def _kernel_payload(payload, config):
     sessions = []
     feature = config["score_feature"]
     strategy = "reviewed_factor_" + digest(config)
+    events = {}
+    for event in payload.get("events", []):
+        events.setdefault(event["effective_date"], []).append(event)
     for session in payload["sessions"]:
         assets = session["assets"]
         ranked = sorted(assets, key=lambda a: (-config["score_direction"]*a["features"][feature], a["security_id"]))
@@ -236,6 +244,8 @@ def _kernel_payload(payload, config):
             "source": {a["security_id"]: a["source"] for a in assets}, "open": {a["security_id"]: a["open"] for a in assets},
             "close": {a["security_id"]: a["close"] for a in assets}, "volume": {a["security_id"]: a["volume"] for a in assets},
             "signals": signals})
+        if session["date"] in events:
+            sessions[-1]["events"] = sorted(events[session["date"]], key=lambda e: e["security_id"])
     return {"mode": "reviewed_backtest", "synthetic_fixture": payload["synthetic_fixture"], "sessions": sessions,
             **{k: v for k, v in config.items() if k not in {"score_feature", "score_direction"}}}
 
@@ -261,6 +271,7 @@ class ReviewedReplayContext:
 
 def run_reviewed(*, registry_path, request_id):
     from atlaspm.engine.replay import replay
+    from atlaspm.engine.replay_performance import reviewed_performance
     path = local_path(registry_path)
     request, payload, event = _verified(path, request_id)
     context = ReviewedReplayContext(path, request_id)
@@ -275,7 +286,9 @@ def run_reviewed(*, registry_path, request_id):
         "real_data_backtest_performed": payload["data_origin"] == "external_data", "source_authenticity_verified_by_software": False,
         "strategy": {"kind": "fixed_factor_rank", "feature": request["config"]["score_feature"], "model_inference_performed": False},
         "execution_assumption": "next_open_cash_equity_simulation_with_prior_session_volume_limits",
-        "scope": "exact_reviewed_interval_and_fixed_prior_known_universe_no_corporate_actions_or_delistings",
+        "scope": ("exact_reviewed_interval_and_dated_universe_with_evidenced_events" if payload.get("events")
+                  else "exact_reviewed_interval_and_fixed_prior_known_universe_no_corporate_actions_or_delistings"),
+        "performance": reviewed_performance(kernel, result),
         "simulation": result, "broker_side_effects": False, "production_model_approved": False}
     run_id = register(path, {"admission_request_id": request_id, "admission_event_sha256": event,
                             "backtest_config": request["config"]}, report, kind="experiment",

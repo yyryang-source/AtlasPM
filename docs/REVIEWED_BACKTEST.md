@@ -15,17 +15,19 @@ report `real_data_backtest_performed: false`.
 
 The current reviewed strategy ranks a single causal factor selected before the
 run. It is not a trained-model forecast or a strategy-selection/tuning workflow.
-The configuration is fixed in the signed request. The universe must be known
-before the first session; symbols are keyed by `conid:` or `ISIN:` throughout
-signals, simulated orders, trades and holdings. Source identifiers are preserved.
+The signed request fixes its configuration. Initial members must be known
+before the first session. Each subsequent change requires dated evidence.
+Signals, orders, trades and holdings use `conid:` or `ISIN:` throughout.
+Ticker changes preserve the typed security ID. Source identifiers are preserved.
 
 The bounded scope is 2–260 consecutive NYSE sessions within 366 calendar days,
 2–20 securities, at most 128 features, and a 32 MiB JSON dataset. Actual
 unadjusted opens and closes are required. Missing sessions or identities,
 future sessions/decision cutoffs, future features, adjusted execution prices, unknown fields and nonfinite values
-are rejected. Margin, derivatives, optimizers, trained-model artifact overrides,
-and intervals containing corporate actions or delistings remain outside this
-adapter. It does not invent adjustments or omit affected holdings.
+are rejected. Margin, derivatives, optimizers, stock-for-stock mergers and
+trained-model artifact overrides remain outside this adapter. Compound
+events for one security on one opening, unpriced fractional claims and
+histories with zero tradable securities on a session are rejected.
 
 A six-category review must establish data rights for **backtesting**, source
 provenance, availability, historical identity, corporate-action coverage,
@@ -55,6 +57,7 @@ sessions:
     close_at: decision cutoff at/after official close, with timezone
     assets:
       - security_id: conid:<positive integer> or ISIN:<12-character identifier>
+        symbol: optional ticker, required across all rows when modeling a rename
         source: one of providers
         observed_at: official NYSE session close, with timezone
         available_at: actual maximum availability of all feature inputs
@@ -132,8 +135,17 @@ Prepare `local_data/review/export.json` and invoke the unified command.
 atlaspm system research --file local_data/review/export.json
 ```
 
-The exporter verifies fixed membership from the preceding UTC date of the
-universe cutoff and again on each trading date. It recomputes stored factors
+The exporter verifies initial membership from the preceding UTC date of the
+universe cutoff and checks each trading date against the historical ledger.
+An optional `events` array in the replay scope enables dated membership.
+Supply all tickers used in the interval as `symbols`, the opening membership
+as `symbol_to_security_id`, and the union of all securities as `sectors`.
+Receipts, factors and bars must cover each active ticker session exactly.
+Use only `intraday_return` or `intraday_range` for event-bearing Gateway
+exports. Raw prices spanning a split cannot be used as momentum evidence.
+The signed training route retains its own event restrictions.
+
+The exporter recomputes stored factors
 using the same algorithm, then reads exchange-calendar slots through the
 Gateway in batches of 512. Each slot must cover five distinct minutes.
 Opening and closing buckets require positive volume. The first bar provides
@@ -189,9 +201,9 @@ An evidence mapping JSON must contain these six paths:
 
 - `data_rights`: rights to use this exact data for historical replay and retain results.
 - `point_in_time`: source availability receipts, revisions and causal factor derivation.
-- `security_identity`: dated listing IDs and the prior-known fixed universe.
-- `corporate_actions`: exact-interval, exact-universe no-event coverage.
-- `delistings`: exact-interval, exact-universe no-event coverage and universe selection review.
+- `security_identity` covers dated listing IDs and the initial universe.
+- `corporate_actions` covers splits, cash dividends, listings and ticker changes.
+- `delistings` covers cash mergers, terminal exits and universe selection review.
 - `quality_review`: completeness, prices, volume, anomalies and reconciliation.
 
 Corporate-action and delisting evidence must additionally use this strict JSON
@@ -209,12 +221,79 @@ shape (replace the role and supply the actual reviewed scope):
 }
 ```
 
-Both endpoints and the sorted identity list must exactly match the dataset.
-Any event, incomplete coverage or missing source reference rejects the request.
-This declaration is not self-authenticating certification: the separate reviewer
-must verify the referenced evidence. Do not remove actual events to satisfy the
-schema; select a genuinely event-free scope or use a future adapter that accounts
-for those events. Each evidence artifact is bounded to 16 MiB.
+Both endpoints and the sorted identity list must match the full dataset.
+Each evidence file is limited to 16 MiB. The reviewer must inspect provenance,
+completeness, timing, terms and the availability of source records.
+
+### Dated changes
+
+Omit `events` from an event-free dataset. If an event occurs, add an array
+of events to the dataset (or Gateway scope). For each evidence role with
+events, use `"assertion": "complete_events_in_exact_scope"` and copy exactly
+that role's rows into its `events` array in the original order. Keep the
+empty assertion for a role with no events. The signed request binds dataset
+bytes, all six proof files, normalized configuration and replay code.
+
+The following illustrative rows require their own verified dates and values.
+
+```json
+[
+  {"event_id":"split-1","kind":"SPLIT","security_id":"conid:123",
+   "effective_date":"2024-01-08","available_at":"2024-01-05T19:00:00Z",
+   "new_shares":2,"old_shares":1},
+  {"event_id":"income-1","kind":"CASH_DIVIDEND","security_id":"conid:123",
+   "effective_date":"2024-01-16","available_at":"2024-01-12T19:00:00Z",
+   "cash_per_share":0.25,"currency":"USD","cash_available_at":"2024-01-25T15:00:00Z"},
+  {"event_id":"exit-1","kind":"CASH_MERGER","security_id":"conid:456",
+   "effective_date":"2024-01-22","available_at":"2024-01-19T20:00:00Z",
+   "cash_per_share":45.2,"currency":"USD","cash_available_at":"2024-01-23T13:00:00Z"}
+]
+```
+
+Every row needs the five common fields above. The exact terms must be known
+strictly before the effective NYSE opening. An event ID is unique across
+both roles. At most one event per security and session is supported.
+
+| Kind | Terms and effect |
+| --- | --- |
+| `LISTING` | First session with this ID. No earlier rows or fills. The first close supplies the earliest ranking signal. |
+| `TICKER_CHANGE` | `old_symbol` and `new_symbol` must agree with both consecutive sessions. Duplicate tickers during a session are blocked. |
+| `SPLIT` | Reduced positive integer `new_shares` and `old_shares`. Quantity, previous volume, stop basis and prior marks move to new units before trading. A fractional remainder requires the three cash fields at a documented price per whole **new** share. |
+| `CASH_DIVIDEND` | Ex-date entitlement uses the previous close quantity. The three cash fields are mandatory. Stops include income earned on retained shares. |
+| `CASH_MERGER`, `DELISTING` | First nontradable session. Remove prices from this date onward. Expire pending targets, retire holdings and recognize documented USD consideration per old share. Only `DELISTING` allows an explicit zero write-off. |
+
+Cash fields are `cash_per_share`, `currency` (USD) and `cash_available_at`.
+Receivables count toward equity from the effective open. The first modeled
+open at or after cash availability releases funds. Claims outside the sample
+remain outstanding. There is no forced sale, tax model or inferred payout.
+
+For a Gateway export the current Security Master must corroborate all
+in-scope events. Event IDs match its `record_id`. A cash merger uses a
+`CASH_EXIT` claim. A listing uses a new identity's `valid_from`. Date-only
+claims must be known on a UTC day strictly before event availability.
+The exporter checks recorded economics where present and rejects missing,
+conflicting, retracted and undeclared actions. Independent evidence is still
+required for exact payment times, cash in lieu, terminal consideration and
+source rights. A local ledger alone does not establish these facts.
+
+### Accounting and performance
+
+Inspect `simulation.event_audit` and `event_audit_root` on event runs.
+Daily equity changes reconcile to overnight price P&L, intraday P&L and
+`corporate_action_pnl` less costs. A missing event field on a quiet day
+means zero. `event_cash_settled` records releases separately to avoid double
+counting income. `outstanding_event_cash` lists end-of-sample receivables.
+
+`performance` uses 252 sessions per year and excludes the initial observation.
+Its comparison series is a frictionless gross total-return basket with
+fractional positions, reset to equal capital in the preceding close's
+members. It counts terminal losses, splits and ex-date income. This is an
+internal comparator with no claim of investability. Historical 95% daily
+VaR and expected shortfall use the worst ceiling of 5% of observed days,
+floored at zero loss, with a 20-return minimum. Shorter samples return null.
+The report also shows two-way turnover, costs, close stress loss, participation
+and partial or unfilled orders. Modeled liquidity does not certify market
+capacity or future performance.
 
 ## Review and run
 

@@ -1,4 +1,4 @@
-"""Aligned descriptive replay performance; synthetic price-only benchmarks."""
+"""Descriptive replay performance with explicit, path-specific benchmarks."""
 from __future__ import annotations
 
 import argparse
@@ -39,6 +39,70 @@ def metrics(returns, benchmark):
                 beta=beta,alpha_annual_arithmetic=(mean-beta*bm)*252 if beta is not None else None,
                 tracking_error=tracking,information_ratio=fmean(active)*252/tracking if tracking else None,
                 benchmark_total_return=prod(1+b for b in benchmark)-1)
+
+
+def _basket_return(before, today):
+    """Daily reset to equal shares of capital in prior-close constituents."""
+    from atlaspm.engine.replay_events import TERMINAL
+
+    actions = {e["security_id"]: e for e in today.get("events", [])}
+    returns = []
+    for sid, prior in before["close"].items():
+        event = actions.get(sid, {})
+        kind = event.get("kind")
+        if kind in TERMINAL:
+            value = event["cash_per_share"]
+        else:
+            value = today["close"][sid]
+            if kind == "SPLIT":
+                value *= event["new_shares"] / event["old_shares"]
+            elif kind == "CASH_DIVIDEND":
+                value += event["cash_per_share"]
+        returns.append(value / prior - 1)
+    return fmean(returns)
+
+
+def reviewed_performance(kernel, result):
+    """Measure the signed run only. Nothing here participates in selection."""
+    from atlaspm.risk.tail_risk import historical_daily_expected_shortfall
+
+    rows, curve = kernel["sessions"], result["curve"]
+    if [r["date"] for r in rows] != [r["date"] for r in curve]:
+        raise ValueError("REPLAY_DATE_ALIGNMENT_FAILED")
+    returns = [r["daily_return"] for r in curve[1:]]
+    benchmark = [_basket_return(a, b) for a, b in zip(rows, rows[1:])]
+    tail = {"historical_days": len(returns), "minimum_days": 20,
+            "daily_var_fraction": None, "daily_expected_shortfall_fraction": None}
+    if len(returns) >= 20:
+        tail.update(historical_daily_expected_shortfall([[r] for r in returns], [1.]))
+        tail["daily_var_fraction"] = max(0., -sorted(returns)[tail["tail_days"] - 1])
+    orders = result["orders"]
+    requested = sum(order["requested"] for order in orders)
+    filled = sum(order["filled"] for order in orders)
+    notionals = sum(trade["reference_price"] * trade["shares"] for trade in result["trades"])
+    return {
+        **metrics(returns, benchmark),
+        "annualization_sessions": 252,
+        "benchmark": "prior_close_equal_weight_daily_reset_fractional_gross_total_return",
+        "benchmark_daily_returns": benchmark,
+        "historical_tail_95": tail,
+        "two_way_turnover_over_mean_equity": notionals / fmean(p["equity"] for p in curve),
+        "transaction_costs": result["total_cost"],
+        "pnl": {"overnight": sum(p["overnight_pnl"] for p in curve),
+                "intraday": sum(p["intraday_pnl"] for p in curve),
+                "corporate_actions": sum(p.get("corporate_action_pnl", 0.) for p in curve),
+                "costs": -result["total_cost"]},
+        "stress": {"equity_shock": kernel["risk_policy"]["equity_shock"],
+                   "max_close_loss_fraction": max(e["stress_loss_fraction"] for e in result["risk_audit"])},
+        "liquidity": {"requested_shares": requested, "filled_shares": filled,
+                      "fill_fraction": filled / requested if requested else None,
+                      "prior_volume_limit": kernel["execution_policy"]["max_participation"],
+                      "peak_fill_participation": max((o["filled"] / o["prior_volume"] for o in orders
+                                                      if o["prior_volume"]), default=None),
+                      "unfilled_orders": sum(o["filled"] == 0 for o in orders),
+                      "partial_orders": sum(0 < o["filled"] < o["requested"] for o in orders),
+                      "market_capacity_verified": False},
+    }
 
 
 def compare(payload, methods=None):

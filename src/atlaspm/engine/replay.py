@@ -103,6 +103,12 @@ def replay(payload, *, _reviewed_context=None):
     sessions = payload["sessions"]
     if not isinstance(sessions, list) or len(sessions) < 2:
         raise ValueError("REQUIRES_TWO_SESSIONS")
+    actions = None
+    if any("events" in row for row in sessions):
+        if _reviewed_context is None:
+            raise ValueError("REVIEWED_EVENT_EVIDENCE_REQUIRED")
+        from atlaspm.engine.replay_events import ActionLedger
+        actions = ActionLedger(sessions)
     holdings, pending, curve, trades = {}, [], [], []
     targets = None
     history, allocations, orders = [], [], []
@@ -178,6 +184,11 @@ def replay(payload, *, _reviewed_context=None):
             raise ValueError("UNVERIFIED_MARK_SOURCE")
         op = {s: finite(v, "open", minimum=.000001) for s,v in row["open"].items()}
         cl = {s: finite(v, "close", minimum=.000001) for s,v in row["close"].items()}
+        action_pnl = 0.
+        if actions:
+            action_pnl = actions.apply(row, holdings=holdings, prior_holdings=prior_holdings,
+                prior_prices=prior_prices, prior_volume=prior_volume, entry_marks=entry_marks,
+                high_marks=high_marks, targets=targets, pending=pending)
         if not op or set(op) != set(cl) or not set(holdings) <= set(op):
             raise ValueError("MISSING_MARK_OR_UNSUPPORTED_CORPORATE_ACTION")
         financing_today=margin.accrue((day-prior_day).days) if margin and prior_day is not None else 0.
@@ -273,6 +284,8 @@ def replay(payload, *, _reviewed_context=None):
                     if lifecycle is not None and not holdings[s]:
                         entry_marks.pop(s,None)
                         high_marks.pop(s,None)
+                        if actions:
+                            actions.income.pop(s, None)
                     if position_scope and s in position_exits:
                         lifecycle_audit.append({"date":str(day),"symbol":s,
                             "kind":"POSITION_EXIT_FILLED" if not holdings[s] else "POSITION_EXIT_PARTIAL",
@@ -308,6 +321,8 @@ def replay(payload, *, _reviewed_context=None):
                         elif position_scope:
                             start,mark=entry_marks[s]
                             entry_marks[s]=(start,(old_qty*mark+qty*op[s])/(old_qty+qty))
+                            if actions:
+                                actions.income[s] = actions.income.get(s, 0.) * old_qty / (old_qty + qty)
                     holdings[s] = holdings.get(s,0)+qty
                     cost = qty*(unit-op[s])
                     cost_today += cost
@@ -328,7 +343,7 @@ def replay(payload, *, _reviewed_context=None):
         equity = cash+sum(v for _,v in pending)+marked_gross(cl)-liability()
         if margin and equity<=0:
             raise ValueError("SYNTHETIC_MARGIN_INSOLVENCY_AT_CLOSE")
-        if not isclose(equity-prior_equity, overnight+intraday-cost_today-financing_today, abs_tol=1e-7):
+        if not isclose(equity-prior_equity, overnight+intraday+action_pnl-cost_today-financing_today, abs_tol=1e-7):
             raise ValueError("DAILY_ATTRIBUTION_FAILED")
         peak = max(peak,equity)
         total_cost += cost_today
@@ -336,6 +351,8 @@ def replay(payload, *, _reviewed_context=None):
                           unsettled_cash=sum(v for _,v in pending), holdings=dict(holdings),
                           daily_return=equity/prior_equity-1, drawdown=equity/peak-1,
                           overnight_pnl=overnight, intraday_pnl=intraday, trade_cost=cost_today))
+        if actions and (row.get("events") or actions.receipts.get(i)):
+            curve[-1].update(corporate_action_pnl=action_pnl, event_cash_settled=actions.receipts.get(i, []))
         if margin:
             curve[-1].update(financing_interest_today=financing_today,**margin.snapshot(marked_gross(cl),equity))
         if policy is not None:
@@ -367,7 +384,8 @@ def replay(payload, *, _reviewed_context=None):
                 for symbol,(start,mark) in entry_marks.items():
                     if symbol not in holdings or (position_scope and symbol in position_exits):
                         continue
-                    change=cl[symbol]/mark-1
+                    income = actions.income.get(symbol, 0.) if actions else 0.
+                    change=(cl[symbol]+income)/mark-1
                     reason=("POSITION_STOP" if change<=-stop else "POSITION_TAKE_PROFIT" if change>=profit else
                             "POSITION_TIME_LIMIT" if i-start+1>=max_hold else None)
                     if position_scope:
@@ -434,6 +452,8 @@ def replay(payload, *, _reviewed_context=None):
                     targets = (str(day), closing, result["weights"])
         prior_day, prior_close, prior_prices, prior_equity = day, closing, cl, equity
         prior_holdings = dict(holdings)
+        if actions:
+            prior_prices = dict(cl)
     risk_chain,risk_root=chain_audit_events(risk_events) if risk_policy is not None else ([],None)
     return dict(research_only=True, live_execution_enabled=False,
                 approved_for_model_training=False, historical_security_identity_verified=False,
@@ -451,6 +471,7 @@ def replay(payload, *, _reviewed_context=None):
                     "automatic_rerisk_enabled":False,"broker_margin_verified":False,
                     "remaining_deleverage_positions":dict(holdings) if reducing and not halted else {}}
                    if reduction_target is not None else {}),
+                **(actions.report() if actions else {}),
                 **(margin.totals() if margin else {}))
 
 

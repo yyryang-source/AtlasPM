@@ -181,7 +181,7 @@ class ReviewedExportTests(unittest.TestCase):
             self.export()
         self.assertFalse(self.output.exists())
 
-    def replay_source(self, *, omit_slot=None, minutes=5, shares=5000., strict=True):
+    def replay_source(self, *, omit_slot=None, minutes=5, shares=5000., strict=True, exit_day=None):
         import duckdb
         from atlaspm.data import hf_stock5m as hf
         path=hf.output_path("2020-01")
@@ -198,6 +198,7 @@ class ReviewedExportTests(unittest.TestCase):
                     {minutes}::BIGINT AS unique_source_minutes
                 FROM sessions CROSS JOIN (VALUES ('AAA'),('BBB')) t(symbol)
                 CROSS JOIN range(78) b(n) WHERE n <> {omit_slot if omit_slot is not None else -1}
+                    AND (symbol <> 'AAA' OR d < DATE '{exit_day or "2020-02-01"}')
             ) TO '{hf._quote(path)}' (FORMAT PARQUET)""")
         factor_db.build("2020-01",source="hf",memory="256MB",threads=1,strict_calendar=strict)
         lineage=exporter.unified_pipeline.factor_preflight("2020-01","2020-01")
@@ -256,6 +257,88 @@ class ReviewedExportTests(unittest.TestCase):
             self.scope_path.write_text("{}",encoding="utf-8")
             with self.assertRaisesRegex(ValueError,"EVIDENCE_CHANGED"):
                 replay.run_reviewed(registry_path=db,request_id=key)
+
+    def action_claims(self, *, exit_day=None):
+        day = exit_day or "2020-01-07"
+        payload = {"kind": "CASH_EXIT" if exit_day else "CASH_DIVIDEND", "effective_date": day,
+                   "security_id": "conid:9000001", "value": "90" if exit_day else "1.25",
+                   "currency": "USD", "successor_id": None, "new_symbol": None}
+        claims = []
+        for line in Path("local_data/claims.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            if row["record_id"] != "listing:AAA":
+                continue
+            row["known_date"] = "2019-12-15"
+            if exit_day:
+                row["payload"]["valid_to"] = day
+                claims.append(row)
+            claims.append({**row, "record_id": "event:AAA", "record_type": "ACTION", "payload": payload})
+        path = Path("local_data/actions.jsonl")
+        path.write_text("\n".join(json.dumps(r) for r in claims), encoding="utf-8")
+        master.ingest(path)
+        return {"kind": "CASH_MERGER" if exit_day else "CASH_DIVIDEND", "event_id": "event:AAA",
+                "available_at": "2020-01-06T20:00:00Z", "effective_date": day,
+                "security_id": "conid:9000001", "cash_per_share": float(payload["value"]),
+                "currency": "USD", "cash_available_at": "2020-01-13T12:00:00Z"}
+
+    def test_gateway_requires_all_visible_actions_and_exact_terms(self):
+        self.replay_source()
+        event = self.action_claims()
+        with self.assertRaisesRegex(ValueError, "UNDECLARED_OR_CONFLICTING_ACTION"):
+            self.replay_export()
+        with self.assertRaisesRegex(ValueError, "ACTION_LEDGER_TERMS"):
+            self.replay_export(events=[{**event, "cash_per_share": .1}])
+        self.assertFalse(self.output.exists())
+        report = self.replay_export(events=[event])
+        self.assertEqual(report["event_count"], 1)
+        self.assertEqual(report["inactive_symbol_sessions"], 0)
+        self.assertEqual(json.loads(self.output.read_bytes())["events"], [event])
+
+    def test_gateway_missing_event_is_not_inferred_from_scope(self):
+        self.replay_source()
+        with self.assertRaisesRegex(ValueError, "MISSING_OR_RETRACTED_ACTION"):
+            self.replay_export(events=[{"kind": "SPLIT", "event_id": "not-in-ledger",
+                "security_id": "conid:9000001", "effective_date": "2020-01-07",
+                "available_at": "2020-01-06T21:45:00Z", "new_shares": 2, "old_shares": 1}])
+        self.assertFalse(self.output.exists())
+
+    def test_gateway_delisted_prices_stop_and_signed_replay_settles_exit(self):
+        from atlaspm.research import reviewed_backtest as replay
+
+        day = "2020-01-07"
+        self.replay_source(exit_day=day)
+        self.receipts = [r for r in self.receipts if r["symbol"] != "AAA" or r["trade_date"] < day]
+        self.write_receipts()
+        event = self.action_claims(exit_day=day)
+        self.scope["events"] = [event]
+        report = self.replay_export()
+        self.assertEqual(report["regular_session_bars"], len(self.receipts) * 78)
+        self.assertEqual(report["missing_selected_symbol_sessions"], 0)
+        self.assertEqual(report["inactive_symbol_sessions"], len(self.calendar) - 3)
+        data = json.loads(self.output.read_bytes())
+        self.assertEqual([a["symbol"] for a in data["sessions"][3]["assets"]], ["BBB"])
+        evidence = {}
+        for role in reviewed.EVIDENCE_ROLES:
+            items = [event] if role == "delistings" else []
+            path = Path("local_data") / (role + ".json")
+            path.write_text(json.dumps({"role": role, "start": self.scope["start"], "end": self.scope["end"],
+                "security_ids": sorted(data["sectors"]), "source_reference": "DETERMINISTIC FIXTURE ONLY",
+                "assertion": "complete_events_in_exact_scope" if items else "no_events_in_exact_scope",
+                "events": items}), encoding="utf-8")
+            evidence[role] = str(path)
+        evidence["quality_review"] = str(self.output.with_suffix(".lineage.json"))
+        evidence["data_rights"] = str(self.scope_path)
+        db = Path("local_data/registry.sqlite3")
+        request = replay.request_admission(registry_path=db, dataset_path=self.output, evidence=evidence,
+            requester="fixture-researcher", config={"score_feature": "intraday_return", "top_k": 1})
+        with patch.dict(os.environ, {"ATLASPM_BACKTEST_REVIEWER": "fixture-reviewer", "ATLASPM_BACKTEST_REVIEW_KEY": "c"*64}):
+            approval = replay.review_template(registry_path=db, request_id=request["request_id"],
+                reviewer="fixture-reviewer", decision="APPROVE", reason="Deterministic gateway event fixture only")
+            replay.record_review(registry_path=db, review=approval, signature=replay.sign_review(approval))
+            sim = replay.run_reviewed(registry_path=db, request_id=request["request_id"])["simulation"]
+        self.assertEqual(sim["curve"][3]["holdings"], {})
+        self.assertGreater(sim["event_audit"][0]["cash_entitlement"], 0)
+        self.assertEqual(sim["event_audit"][0]["settlement_open"], "2020-01-13")
 
     def test_scope_and_ledger_must_match_historical_execution_basis(self):
         with self.assertRaisesRegex(ValueError,"HF_FIXED_UNIVERSE"):

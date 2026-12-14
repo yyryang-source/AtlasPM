@@ -66,6 +66,242 @@ class ReviewedBacktestTests(unittest.TestCase):
         rb.record_review(registry_path=self.db, review=body, signature=rb.sign_review(body))
         return body
 
+    def flat_prices(self):
+        self.config.update(fee_bps=0, slippage_bps=0,
+            execution_policy={"max_participation": .01, "impact_bps_at_full_participation": 0, "fill_fraction": 1.})
+        self.config["position_lifecycle"]["max_holding_sessions"] = 20
+        for session in self.panel["sessions"]:
+            for asset in session["assets"]:
+                asset.update(open=100, close=100)
+        return self.panel["sessions"]
+
+    def action(self, kind, index=2, **terms):
+        day = self.panel["sessions"][index]["date"]
+        event = {"kind": kind, "security_id": "conid:9001", "event_id": kind + "-" + day, "effective_date": day,
+                 "available_at": day+"T09:29:59-05:00", **terms}
+        if "cash_per_share" in event:
+            event.setdefault("currency", "USD")
+            event.setdefault("cash_available_at", self.panel["sessions"][4]["open_at"])
+        self.panel.setdefault("events", []).append(event)
+        return event
+
+    def save_actions(self):
+        self.save()
+        for role in ("corporate_actions", "delistings"):
+            selected = [e for e in self.panel["events"]
+                        if (e["kind"] in {"DELISTING", "CASH_MERGER"}) == (role == "delistings")]
+            if selected:
+                path = Path(self.evidence[role])
+                body = json.loads(path.read_text())
+                body.update(assertion="complete_events_in_exact_scope", events=selected)
+                path.write_text(json.dumps(body), encoding="utf-8")
+
+    def replay_actions(self):
+        self.save_actions()
+        key = self.request()
+        self.review(key)
+        return rb.run_reviewed(registry_path=self.db, request_id=key)
+
+    def test_split_adjusts_quantity_lifecycle_and_prior_volume_without_manufacturing_return(self):
+        from atlaspm.execution.oms_controls import verify_audit_chain
+        sessions = self.flat_prices()
+        self.action("SPLIT", new_shares=2, old_shares=1)
+        for row in sessions[2:]:
+            row["assets"][0].update(open=50, close=50)
+        sessions[1]["assets"][0].update(volume=100, features={"momentum": 0})
+        out = self.replay_actions()
+        sim = out["simulation"]
+        self.assertTrue(verify_audit_chain(sim["event_audit"], sim["event_audit_root"]))
+        self.assertEqual(sim["event_audit"][0]["shares_after"], 18)
+        self.assertEqual(sim["orders"][1]["prior_volume"], 200)
+        self.assertEqual(sim["orders"][1]["filled"], 2)
+        self.assertEqual(sim["curve"][2]["holdings"]["conid:9001"], 16)
+        self.assertEqual(sim["position_exit_latches"], {})
+        self.assertEqual(sim["total_return"], 0)
+        self.assertEqual(out["performance"]["benchmark_total_return"], 0)
+        self.assertEqual(out["performance"]["liquidity"]["partial_orders"], 1)
+
+    def test_reverse_split_requires_explicit_fraction_price_and_preserves_unpaid_cash(self):
+        sessions = self.flat_prices()
+        self.config["rebalance_sessions"] = 20
+        action = self.action("SPLIT", new_shares=1, old_shares=2)
+        for row in sessions[2:]:
+            row["assets"][0].update(open=200, close=200)
+        with self.assertRaisesRegex(ValueError, "FRACTIONAL_CASH_TERMS"):
+            self.replay_actions()
+        action.update(cash_per_share=180, currency="USD", cash_available_at=sessions[-1]["close_at"])
+        out = self.replay_actions()
+        sim = out["simulation"]
+        self.assertEqual(sim["curve"][-1]["holdings"], {"conid:9001": 4})
+        self.assertEqual(sim["curve"][-1]["equity"], 990)
+        self.assertEqual(sim["curve"][-1]["settled_cash"], 100)
+        self.assertEqual(out["performance"]["pnl"]["corporate_actions"], -10)
+        self.assertEqual(sim["outstanding_event_cash"], [{"event_id": action["event_id"], "amount": 90.}])
+
+    def test_dividend_entitlement_lag_and_exit_reference_use_previous_close_shares(self):
+        sessions = self.flat_prices()
+        self.action("CASH_DIVIDEND", cash_per_share=15, cash_available_at=sessions[3]["close_at"])
+        for row in sessions[2:]:
+            row["assets"][0].update(open=85, close=85)
+        out = self.replay_actions()
+        sim = out["simulation"]
+        ex = sim["curve"][2]
+        self.assertEqual(ex["overnight_pnl"], -135)
+        self.assertEqual(ex["corporate_action_pnl"], 135)
+        self.assertEqual(ex["unsettled_cash"], 135)
+        self.assertEqual(sim["curve"][3]["settled_cash"], 100)
+        self.assertEqual(sim["curve"][4]["event_cash_settled"][0]["amount"], 135)
+        self.assertEqual(sim["trades"][1]["date"], sessions[4]["date"])
+        self.assertEqual(sim["position_exit_latches"], {})
+        self.assertEqual(sim["total_return"], 0)
+        self.assertEqual(out["performance"]["benchmark_total_return"], 0)
+
+    def test_ex_date_buyer_has_no_entitlement(self):
+        self.flat_prices()
+        self.action("CASH_DIVIDEND", 1, cash_per_share=1)
+        out = self.replay_actions()
+        self.assertEqual(out["simulation"]["event_audit"][0]["cash_entitlement"], 0)
+        self.assertAlmostEqual(out["performance"]["benchmark_total_return"], .005)
+
+    def test_cash_merger_expires_target_and_settles_without_order_or_early_use(self):
+        sessions = self.flat_prices()
+        self.action("CASH_MERGER", cash_per_share=80)
+        for row in sessions[2:]:
+            row["assets"].pop(0)
+        out = self.replay_actions()
+        sim = out["simulation"]
+        self.assertEqual(sim["curve"][2]["holdings"], {})
+        self.assertEqual(sim["event_audit"][0]["cancelled_target_weight"], .9)
+        self.assertEqual(sim["curve"][2]["equity"], 820)
+        self.assertEqual(sim["curve"][2]["unsettled_cash"], 720)
+        self.assertEqual(sim["trades"][1]["symbol"], "ISIN:US0000000001")
+        self.assertEqual(sim["trades"][1]["date"], sessions[4]["date"])
+        self.assertEqual(sim["curve"][4]["unsettled_cash"], 0)
+        self.assertAlmostEqual(out["performance"]["benchmark_total_return"], -.1)
+
+    def test_delisting_writeoff_triggers_halt_before_new_buys(self):
+        sessions = self.flat_prices()
+        self.action("DELISTING", cash_per_share=0)
+        for row in sessions[2:]:
+            row["assets"].pop(0)
+        sim = self.replay_actions()["simulation"]
+        self.assertTrue(sim["risk_halt_latched"])
+        self.assertEqual(sim["curve"][2]["corporate_action_pnl"], -900)
+        self.assertEqual(sim["curve"][2]["equity"], 100)
+        self.assertEqual(len(sim["orders"]), 1)
+        self.assertEqual(sim["position_lifecycle_audit"][0]["kind"], "OPEN_RISK_HALT")
+
+    def test_listing_is_ranked_only_after_first_observed_close(self):
+        sessions = self.flat_prices()
+        self.action("LISTING")
+        for row in sessions[:2]:
+            row["assets"].pop(0)
+        out = self.replay_actions()
+        sim = out["simulation"]
+        self.assertEqual(sim["trades"][0]["symbol"], "ISIN:US0000000001")
+        first = next(o for o in sim["orders"] if o["symbol"] == "conid:9001")
+        self.assertEqual(first["date"], sessions[3]["date"])
+        self.assertEqual(out["performance"]["benchmark_total_return"], 0)
+
+    def test_ticker_change_keeps_one_position_and_rejects_collisions(self):
+        sessions = self.flat_prices()
+        event = self.action("TICKER_CHANGE", old_symbol="OLD", new_symbol="NEW")
+        for i, row in enumerate(sessions):
+            row["assets"][0].update(symbol="OLD" if i < 2 else "NEW")
+            row["assets"][1].update(symbol="OTHER")
+        sim = self.replay_actions()["simulation"]
+        self.assertEqual(len(sim["trades"]), 1)
+        self.assertEqual(sim["curve"][-1]["holdings"], {"conid:9001": 9})
+        sessions[2]["assets"][1]["symbol"] = "NEW"
+        with self.assertRaisesRegex(ValueError, "IDENTITY_CONFLICT"):
+            rb._dataset(self.panel, self.config)
+        event["old_symbol"] = "WRONG"
+        with self.assertRaisesRegex(ValueError, "RENAME_HISTORY"):
+            rb._dataset(self.panel, self.config)
+
+    def test_actions_require_exact_independent_coverage_and_signature_at_publication(self):
+        from atlaspm.engine.replay import replay
+        self.flat_prices()
+        self.action("CASH_DIVIDEND", cash_per_share=1.)
+        self.save()
+        with self.assertRaisesRegex(ValueError, "EVENT_EVIDENCE_MISMATCH"):
+            self.request()
+        self.save_actions()
+        path = Path(self.evidence["corporate_actions"])
+        original = path.read_bytes()
+        changed = json.loads(original)
+        changed["events"][0]["cash_per_share"] = True
+        path.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(ValueError, "EVENT_EVIDENCE_MISMATCH"):
+            self.request()
+        path.write_bytes(original)
+        key = self.request()
+        self.review(key)
+        kernel = rb._kernel_payload(self.panel, rb.configuration(self.config))
+        kernel["sessions"][2]["events"][0]["cash_per_share"] = 5
+        with self.assertRaisesRegex(ValueError, "PAYLOAD_MISMATCH"):
+            replay(kernel, _reviewed_context=rb.ReviewedReplayContext(self.db, key))
+        path.write_bytes(original+b" ")
+        with self.assertRaisesRegex(ValueError, "EVIDENCE_CHANGED"):
+            rb.run_reviewed(registry_path=self.db, request_id=key)
+
+    def test_action_schema_causality_and_coverage_reject_ambiguous_history(self):
+        sessions = self.flat_prices()
+        event = self.action("CASH_DIVIDEND", cash_per_share=1)
+        original = dict(event)
+        for changes, reason in [
+            ({"effective_date": "2020-01-04"}, "OUT_OF_SCOPE"),
+            ({"available_at": sessions[2]["open_at"]}, "NOT_KNOWN"),
+            ({"cash_available_at": sessions[1]["close_at"]}, "CASH_TERMS"),
+            ({"cash_per_share": False}, "finite number"),
+            ({"currency": "EUR"}, "CASH_TERMS"),
+            ({"kind": "STOCK_MERGER"}, "UNSUPPORTED_TERMS"),
+            ({"kind": "DELISTING"}, "COVERAGE"),
+            ({"unrecognized": 1}, "UNSUPPORTED_TERMS"),
+            ({"security_id": "conid:555"}, "OUT_OF_SCOPE"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, reason):
+                self.panel["events"][0] = {**original, **changes}
+                rb._dataset(self.panel, self.config)
+        self.panel["events"] = [original, {**original, "event_id": "conflict"}]
+        with self.assertRaisesRegex(ValueError, "DUPLICATE"):
+            rb._dataset(self.panel, self.config)
+
+    def test_dynamic_history_pre_event_prefix_matches_shorter_separately_signed_interval(self):
+        sessions = self.flat_prices()
+        self.action("DELISTING", 4, cash_per_share=0)
+        for row in sessions[4:]:
+            row["assets"].pop(0)
+        full = self.replay_actions()["simulation"]
+        self.panel.pop("events")
+        self.panel["sessions"] = sessions[:4]
+        self.save()
+        key = self.request()
+        self.review(key)
+        shorter = rb.run_reviewed(registry_path=self.db, request_id=key)["simulation"]
+        self.assertEqual(full["curve"][:4], shorter["curve"])
+        self.assertEqual(full["risk_audit"][:4], shorter["risk_audit"])
+
+    def test_tail_loss_needs_twenty_returns_and_report_reconciles_to_equity(self):
+        import pandas_market_calendars as calendars
+        sessions = self.flat_prices()
+        for day in calendars.get_calendar("NYSE").schedule("2020-01-14", "2020-01-31").index:
+            row = deepcopy(sessions[-1])
+            d = day.date().isoformat()
+            row.update(date=d, open_at=d+"T09:30:00-05:00", close_at=d+"T16:00:00-05:00")
+            for asset in row["assets"]:
+                asset.update(observed_at=row["close_at"], available_at=row["close_at"])
+            sessions.append(row)
+        self.action("CASH_DIVIDEND", cash_per_share=1)
+        sessions[5]["assets"][0]["close"] = 95
+        out = self.replay_actions()
+        perf = out["performance"]
+        self.assertEqual(perf["historical_tail_95"]["historical_days"], 20)
+        self.assertAlmostEqual(perf["historical_tail_95"]["daily_var_fraction"], 45/1009)
+        self.assertAlmostEqual(perf["historical_tail_95"]["daily_expected_shortfall_fraction"], 45/1009)
+        self.assertAlmostEqual(sum(perf["pnl"].values()), out["simulation"]["curve"][-1]["equity"]-1000)
+        self.assertAlmostEqual(perf["total_return"], out["simulation"]["total_return"])
+
     def test_actual_replay_costs_settlement_exits_and_registry_keep_origin_and_identity(self):
         key = self.request()
         self.assertFalse(rb.status(registry_path=self.db, request_id=key)["formal_backtest_authorized"])
